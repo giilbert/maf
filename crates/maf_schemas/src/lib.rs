@@ -10,6 +10,8 @@
 //! - [`admin`]: types used in the admin API.
 //!
 //! - (enabled with the `error-response` feature) `error`: API error responses.
+//! - (enabled with the `ws-handshake` feature) `handshake`: the server side of the WebSocket
+//!   handshake, shared by every MAF server implementation.
 
 pub mod admin;
 pub mod apps;
@@ -21,3 +23,6 @@ pub mod typed;
 pub mod error;
 #[cfg(feature = "error-response")]
 pub use error::ErrorResponse;
+
+#[cfg(feature = "ws-handshake")]
+pub mod handshake;

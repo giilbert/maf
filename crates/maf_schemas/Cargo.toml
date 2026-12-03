@@ -13,14 +13,17 @@ readme = "../../README.md"
 anyhow = "^1.0.96"
 axum = { version = "0.8.3", features = ["macros", "ws"], optional = true }
 colored = "3.0.0"
+futures-util = { version = "0.3.31", features = ["sink"], optional = true }
 rand = "0.9.1"
 schemars = "1.0.4"
 serde = { version = "^1", features = ["derive", "rc"] }
 serde_json = "1.0.140"
 thiserror = "^2"
+tokio = { version = "1.44.2", features = ["time"], optional = true }
 toml = "0.8.23"
 tracing = "0.1.41"
 uuid = { version = "1.16.0", features = ["serde", "v4"] }
 
 [features]
 error-response = ["dep:axum"]
+ws-handshake = ["dep:axum", "dep:futures-util", "dep:tokio"]

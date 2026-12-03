@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -11,10 +10,9 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use maf_schemas::apps::ConnectQueryParams;
 use maf_schemas::error::ErrorResponse;
-use maf_schemas::packet::{ServerHandshake, TxPacket};
+use maf_schemas::handshake::server_handshake;
 use maf_schemas::project_config::{AuthMode, ProjectConfigFile};
 use tokio::sync::{Mutex, mpsc};
-use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::server::RoomCore;
@@ -59,41 +57,11 @@ impl WsConnection {
         ws: WebSocket,
         auth_data: Option<serde_json::Value>,
     ) -> anyhow::Result<Self> {
-        let (mut raw_ws_tx, mut raw_ws_rx) = ws.split();
+        let id = Uuid::new_v4();
+        let (raw_ws_tx, raw_ws_rx) = server_handshake(ws, id).await?;
 
         let (message_tx, message_rx) = mpsc::channel::<bindings::Message>(100);
         let (command_tx, command_rx) = mpsc::channel::<ConnectionCommand>(100);
-
-        let id = Uuid::new_v4();
-
-        // Try to receive a handshake message within 1 second of the connection being established.
-        // If we can't, or if we receive an invalid message, we'll close the connection.
-        //
-        // TODO: real error responses/reporting here
-        match timeout(Duration::from_secs(1), raw_ws_rx.next()).await {
-            Ok(Some(Ok(Message::Text(_message)))) => {
-                raw_ws_tx
-                    .send(Message::Text(
-                        serde_json::to_string(&TxPacket::Handshake::<()>(ServerHandshake { id }))?
-                            .into(),
-                    ))
-                    .await?;
-
-                // TODO: take auth payload and do something
-            }
-            // Failed to receive a message within the timeout, or an error occurred while receiving
-            rest => {
-                let mut ws = raw_ws_tx.reunite(raw_ws_rx)?;
-                ws.close().await?;
-
-                match rest {
-                    Ok(Some(Ok(_))) => anyhow::bail!("invalid type received during handshake"),
-                    Ok(Some(Err(error))) => anyhow::bail!("{error:?}"),
-                    Ok(None) => anyhow::bail!("websocket closed during handshake"),
-                    Err(_) => anyhow::bail!("websocket handshake timed out"),
-                }
-            }
-        }
 
         Ok(Self {
             shared: WsConnectionHandle {

@@ -18,6 +18,9 @@ export interface MafClientOptions {
  * hosted at a custom URL.
  * - `{ type: "platform", url: URL | string, app: string }` to connect to MAF
  * Platform at the specified URL for the specified app.
+ * - `"custom"` to connect to a custom server. The `url` given should be a URL
+ * to a room's connection endpoint. The route layout and configuration of rooms
+ * is up to the server implementation and is not standardized by MAF.
  */
 export type MafServerOptions =
   | { type: "dev"; url?: string | URL }
@@ -26,6 +29,7 @@ export type MafServerOptions =
       url: string | URL;
       app: string;
     }
+  | { type: "custom"; url: string | URL }
   | "dev";
 
 export const DEFAULT_DEV_SERVER_URL = "http://localhost:1147";
@@ -105,6 +109,8 @@ export class MafUntypedBaseClient extends Emittery<MafClientEvents> {
     } else if (options.server.type === "platform") {
       url = new URL(options.server.url);
       url.pathname = `@/${options.server.app}`;
+    } else if (options.server.type === "custom") {
+      url = new URL(options.server.url);
     } else {
       throw new Error("Invalid server options");
     }
@@ -131,7 +137,7 @@ export class MafUntypedBaseClient extends Emittery<MafClientEvents> {
       } else if (options.auth.type === "anonymous") {
         connectionUrl.searchParams.set(
           "auth",
-          btoa(JSON.stringify(options.auth.data || {}))
+          btoa(JSON.stringify(options.auth.data || {})),
         );
       } else {
         throw new Error("Invalid auth options");
@@ -155,7 +161,7 @@ export class MafUntypedBaseClient extends Emittery<MafClientEvents> {
             session: "12345",
           },
         },
-      })
+      }),
     );
 
     const handshakeResponse = await new Promise<SessionInfo>(
@@ -166,11 +172,11 @@ export class MafUntypedBaseClient extends Emittery<MafClientEvents> {
             const { data, type } = JSON.parse(event.data);
             if (type === "Handshake") resolve(data);
           },
-          { once: true }
+          { once: true },
         );
 
         ws.addEventListener("error", reject, { once: true });
-      }
+      },
     );
 
     this._sessionInfo = handshakeResponse;
@@ -195,7 +201,7 @@ export class MafUntypedBaseClient extends Emittery<MafClientEvents> {
         ws.removeEventListener("message", handleMessage);
         this.emit("close", undefined);
       },
-      { once: true }
+      { once: true },
     );
 
     return handshakeResponse;
@@ -267,7 +273,7 @@ export class MafUntypedBaseClient extends Emittery<MafClientEvents> {
 
       if (this._rpcCalls.size > MAX_RPC_CALLS) {
         reject(
-          new Error(`Maximum number of RPC calls exceeded (${MAX_RPC_CALLS})`)
+          new Error(`Maximum number of RPC calls exceeded (${MAX_RPC_CALLS})`),
         );
         return;
       }

@@ -9,6 +9,7 @@ axum = { version = "0.8.3", features = ["macros", "ws"] }
 maf = { version = "0.1.0-alpha.6", path = "../maf", features = ["native"] }
 maf_schemas = { version = "0.1.0-alpha.6", path = "../maf_schemas", features = [
     "error-response",
+    "ws-handshake",
 ] }
 serde_json = "1.0.140"
 tokio = { version = "1.44.2", features = ["full"] }

@@ -6,7 +6,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use maf::platform::Message as PlatformMessage;
 use maf::prelude::Uuid;
-use maf_schemas::packet::{ServerHandshake, TxPacket};
+use maf_schemas::handshake::server_handshake;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 
@@ -17,33 +17,7 @@ pub struct Connection {
 impl Connection {
     pub async fn new(ws: WebSocket, auth_data: Option<serde_json::Value>) -> anyhow::Result<Self> {
         let id = Uuid::new_v4();
-        let (mut ws_tx, mut ws_rx) = ws.split();
-
-        // The client speaks first; reply with exactly one handshake (as `maf_core` does).
-        // TODO: Refactor this duplicated code (in maf_platform_host/../container.rs)
-        match timeout(Duration::from_secs(1), ws_rx.next()).await {
-            Ok(Some(Ok(Message::Text(_message)))) => {
-                ws_tx
-                    .send(Message::Text(
-                        serde_json::to_string(&TxPacket::Handshake::<()>(ServerHandshake { id }))?
-                            .into(),
-                    ))
-                    .await?;
-
-                // TODO: take auth payload and do something
-            }
-            rest => {
-                let mut ws = ws_tx.reunite(ws_rx)?;
-                ws.close().await?;
-
-                match rest {
-                    Ok(Some(Ok(_))) => anyhow::bail!("invalid type received during handshake"),
-                    Ok(Some(Err(error))) => anyhow::bail!("{error:?}"),
-                    Ok(None) => anyhow::bail!("websocket closed during handshake"),
-                    Err(_) => anyhow::bail!("websocket handshake timed out"),
-                }
-            }
-        }
+        let (mut ws_tx, mut ws_rx) = server_handshake(ws, id).await?;
 
         let (server_send_tx, mut server_send_rx) = mpsc::channel::<PlatformMessage>(100);
         let (client_send_tx, client_send_rx) = mpsc::channel::<PlatformMessage>(100);

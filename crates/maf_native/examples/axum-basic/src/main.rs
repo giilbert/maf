@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use maf_native::{
-    axum::{MafRoutes, Room, RouteConfig},
-    prelude::*,
-};
+use maf_native::axum::{MafRoutes, Room, RouteConfig};
+use maf_native::prelude::*;
 use tokio::sync::RwLock;
-use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, fmt};
 
 struct CounterStore {
     count: i32,
@@ -90,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
         });
 
     let address = "0.0.0.0:1147";
-    tracing::info!("Server listening on {address}");
+    tracing::info!("server listening on {address}");
 
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, router).await?;
