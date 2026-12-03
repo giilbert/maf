@@ -12,7 +12,9 @@ use sea_orm_migration::prelude::*;
 #[derive(DeriveIden)]
 enum Token {
     Table,
+    #[allow(clippy::enum_variant_names)]
     Token,
+    #[allow(clippy::enum_variant_names)]
     TokenHash,
 }
 

@@ -376,7 +376,7 @@ impl App {
 
         let mut data: Vec<(&str, serde_json::Value)> = Vec::with_capacity(stores.len());
 
-        for (_store_id, store) in stores.iter() {
+        for store in stores.values() {
             let serialized = (store.serializer)(&*store.data.read().await, user)
                 .context("failed to serialize store")?;
 
@@ -408,13 +408,10 @@ impl App {
     async fn run_async(self) {
         let background_ctx = BackgroundFnContext { app: self.clone() };
 
-        match self.inner.init.as_ref() {
-            Some(handler) => {
-                if let Err(e) = handler(background_ctx.clone()).await {
-                    println!("failed to run init function: {e}");
-                }
-            }
-            None => {}
+        if let Some(handler) = self.inner.init.as_ref()
+            && let Err(e) = handler(background_ctx.clone()).await
+        {
+            println!("failed to run init function: {e}");
         }
 
         let background = self
