@@ -17,8 +17,8 @@ pub struct OnConnectDiconnectContext {
 pub enum OnConnectDisconnectError {
     #[error("state error: {0}")]
     State(#[from] LocalStateError),
-    #[error("infalliable error: {0}")]
-    Infalliable(#[from] std::convert::Infallible),
+    #[error("infallible error: {0}")]
+    Infallible(#[from] std::convert::Infallible),
 }
 
 impl CallableFetch<App> for OnConnectDiconnectContext {

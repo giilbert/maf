@@ -50,6 +50,14 @@ async fn try_main() -> anyhow::Result<()> {
 
     tracing::info!("Server is listening on {}", address);
 
+    // Turn SIGTERM (what fly.io and Docker send) and Ctrl-C into a graceful shutdown.
+    let cancel_token = state.cancel_token().clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received, draining connections");
+        cancel_token.cancel();
+    });
+
     if state.environment() == Environment::Development {
         let dev_console = dev_console::DevConsole::new(state.clone());
         tokio::spawn(async move {
@@ -73,4 +81,34 @@ async fn try_main() -> anyhow::Result<()> {
     tracing::info!("Good night!");
 
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM on Unix.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(?error, "failed to listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(?error, "failed to listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }

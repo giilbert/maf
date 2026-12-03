@@ -66,7 +66,9 @@ impl<R: RoomHostImpl> ContainerRuntime<R> {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = cancel_token.cancelled() => {}
+                    // `cancelled()` resolves immediately on every iteration once cancelled, so we
+                    // must leave the loop here or it busy-spins.
+                    _ = cancel_token.cancelled() => break,
                     key = rx.recv() => {
                         let host = match host.upgrade() {
                             Some(host) => host,

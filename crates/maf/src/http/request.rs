@@ -50,6 +50,8 @@ pub enum RequestError {
     RequestFailed(ErrorCode),
     #[error("Body write failed: {0}")]
     Body(StreamError),
+    #[error("Invalid response: {0}")]
+    InvalidResponse(#[from] crate::http::InvalidResponseError),
 }
 
 pub trait IntoUri {
@@ -144,7 +146,11 @@ impl Request {
 
         // Send request body
         match self.body {
-            RequestBody::None => {}
+            // The body must still be finished: dropping an `OutgoingBody` without `finish` marks
+            // the request as incomplete under WASI HTTP.
+            RequestBody::None => {
+                OutgoingBody::finish(body, None).map_err(RequestError::RequestFailed)?;
+            }
             RequestBody::Full(data) => {
                 let body_stream = body.write().expect("Body should be writable");
                 let mut left = &data[..];
@@ -188,7 +194,7 @@ impl Request {
             .expect("Response should not have been taken");
 
         let response = response.map_err(RequestError::RequestFailed)?;
-        Ok(Response::from(response))
+        Ok(Response::try_from(response)?)
     }
 }
 

@@ -8,7 +8,7 @@ use colored::Colorize;
 use maf_schemas::apps::CreateUserAppRequest;
 
 use crate::input::input;
-use crate::{pretty, Context};
+use crate::{Context, pretty};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AppCommands {
@@ -16,8 +16,8 @@ pub enum AppCommands {
     List,
     /// Create a new app
     Create,
-    /// Get service account credentials for an app by name, or the current project's app if no name
-    /// is provided
+    /// Generate new service account credentials for an app by name, or the current project's app
+    /// if no name is provided. This rotates the client secret: the previous one stops working.
     Credentials { name: Option<String> },
     /// Show information about an app by name, or the current project's app if no name is provided
     View { name: Option<String> },
@@ -40,21 +40,21 @@ pub async fn handle_commands(context: &mut Context, command: AppCommands) -> any
         AppCommands::Credentials { name } => match name {
             Some(name) => get_app_credentials(context, &name).await,
             None => {
-                let project = context.assert_project();
+                let project = context.assert_project()?;
                 get_app_credentials(context, &project.data.name).await
             }
         },
         AppCommands::View { name } => match name {
             Some(name) => view_app(context, &name).await,
             None => {
-                let project = context.assert_project();
+                let project = context.assert_project()?;
                 view_app(context, &project.data.name).await
             }
         },
         AppCommands::Delete { name } => match name {
             Some(name) => delete_app(context, name).await,
             None => {
-                let project = context.assert_project();
+                let project = context.assert_project()?;
                 delete_app(context, project.data.name.clone()).await
             }
         },
@@ -66,7 +66,7 @@ pub async fn handle_commands(context: &mut Context, command: AppCommands) -> any
 }
 
 async fn list_apps(context: &Context) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let apps = context
         .get::<Vec<maf_schemas::apps::App>>("/api/v1/apps")
@@ -89,7 +89,7 @@ async fn show_short_app_info(
     name: &str,
     silent: bool,
 ) -> anyhow::Result<maf_schemas::apps::App> {
-    context.assert_token();
+    context.assert_token()?;
 
     if !silent {
         println!("Fetching app `{name}`...\n");
@@ -111,7 +111,7 @@ async fn show_short_app_info(
 }
 
 async fn view_app(context: &Context, name: &str) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let app = show_short_app_info(context, name, false).await?;
 
@@ -126,11 +126,13 @@ async fn view_app(context: &Context, name: &str) -> anyhow::Result<()> {
 }
 
 async fn create_app(context: &Context) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let config: CreateUserAppRequest = match context.project_config.as_ref() {
         Some(config) => {
-            pretty::info!("Found existing project configuration. This will create a new app in the current organization.");
+            pretty::info!(
+                "Found existing project configuration. This will create a new app in the current organization."
+            );
 
             println!();
             println!("{}: {}", "Name".bold(), config.data.name);
@@ -194,37 +196,67 @@ async fn create_app(context: &Context) -> anyhow::Result<()> {
         .context("Failed to create app")?;
 
     println!("App `{}` created!", app.name);
+    pretty::info!(
+        "Run `maf app credentials {}` to get its service account credentials.",
+        app.name
+    );
 
     Ok(())
 }
 
 async fn get_app_credentials(context: &Context, name: &str) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let app = show_short_app_info(context, name, false).await?;
 
+    // The server only stores a hash of the secret, so getting credentials means generating a new
+    // secret, which invalidates the current one.
+    println!();
+    pretty::warn!(
+        "This generates a new client secret for `{}`. The current secret stops working immediately, so services using it must be updated.",
+        app.name
+    );
+    let confirmed = dialoguer::Confirm::new()
+        .with_prompt("Rotate the client secret?")
+        .default(false)
+        .interact()
+        .context("Failed to read confirmation")?;
+    if !confirmed {
+        pretty::error!("Aborted");
+        return Ok(());
+    }
+
+    let credentials = context
+        .post::<maf_schemas::apps::AppCredentials>(
+            format!("/api/v1/apps/{name}/credentials"),
+            serde_json::json!({}),
+        )
+        .await
+        .context("Failed to rotate app credentials")?;
+
     const CREDENTIALS_PATH: &str = "credentials.txt";
 
-    tokio::fs::write(
-        CREDENTIALS_PATH,
-        format!(
-            r#"# MAF service client credentials for {name}
+    let contents = format!(
+        r#"# MAF service client credentials for {name}
 MAF_CLIENT_ID={client_id}
 MAF_CLIENT_SECRET={secret}"#,
-            name = app.name,
-            client_id = app.api_client_id,
-            secret = app.api_secret
-        ),
-    )
-    .await?;
+        name = app.name,
+        client_id = credentials.api_client_id,
+        secret = credentials.api_secret
+    );
+    crate::config::write_private_file(std::path::Path::new(CREDENTIALS_PATH), &contents)
+        .with_context(|| format!("Failed to write {CREDENTIALS_PATH}"))?;
 
     println!("Credentials for app `{name}` written to `{CREDENTIALS_PATH}`");
+    pretty::warn!(
+        "`{CREDENTIALS_PATH}` contains a secret. Do not commit it: add it to your `.gitignore`."
+    );
 
     Ok(())
 }
 
 async fn delete_app(context: &Context, name: String) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     show_short_app_info(context, &name, false).await?;
 

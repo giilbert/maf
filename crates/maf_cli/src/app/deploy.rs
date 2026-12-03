@@ -4,8 +4,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_zip::tokio::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
-use futures_util::io::Cursor;
 use futures_util::TryStreamExt;
+use futures_util::io::Cursor;
 use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use reqwest::Body;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,7 +14,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::app::show_short_app_info;
 use crate::dev::run_build_command;
-use crate::{pretty, Context};
+use crate::{Context, pretty};
 
 /// `maf app deploy <name> <wasm_module_path>` command handler
 ///
@@ -25,14 +25,14 @@ pub async fn handle_deploy(
     name: Option<String>,
     wasm_module_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let (name, wasm_module_path) = match (name, wasm_module_path) {
         // The app is already built into a bundle at the specified path
         (Some(name), Some(path)) => (name, path),
         // The app needs to be built from the current project
         _ => {
-            let project = context.assert_project();
+            let project = context.assert_project()?;
             let name = project.data.name.clone();
 
             let release_target = project
@@ -54,7 +54,21 @@ pub async fn handle_deploy(
     println!();
 
     // Check if the app exists
-    let should_create_app = show_short_app_info(context, &name, true).await.is_err();
+    // Only a 404 means the app does not exist yet; any other failure (network, auth, server
+    // error) must not be mistaken for it and trigger creating a new app.
+    let should_create_app = match show_short_app_info(context, &name, true).await {
+        Ok(_) => false,
+        Err(error)
+            if error
+                .downcast_ref::<crate::context::HttpError>()
+                .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) =>
+        {
+            true
+        }
+        Err(error) => {
+            return Err(error.context(format!("failed to check whether app `{name}` exists")));
+        }
+    };
 
     if should_create_app {
         pretty::info!("This deployment will:");
@@ -121,7 +135,7 @@ async fn deploy_wasm_module(context: &Context, name: String, path: &Path) -> any
         .await?;
 
     if !response.status().is_success() {
-        anyhow::bail!(crate::context::handle_error_response(response).await?);
+        return Err(crate::context::handle_error_response(response).await.into());
     }
 
     bar.set_style(ProgressStyle::default_bar().template("{wide_msg} [{elapsed_precise}]")?);
@@ -153,7 +167,11 @@ async fn deploy_wasm_module(context: &Context, name: String, path: &Path) -> any
             .await?;
 
         if !config_update_response.status().is_success() {
-            anyhow::bail!(crate::context::handle_error_response(config_update_response).await?);
+            return Err(
+                crate::context::handle_error_response(config_update_response)
+                    .await
+                    .into(),
+            );
         }
     }
 

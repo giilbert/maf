@@ -6,7 +6,12 @@ use crate::apps::RoomCreationStrategy;
 
 /// The configuration file for a MAF project, stored at `maf-project.toml` in the root of the
 /// project directory.
+///
+/// Unknown keys are rejected: a misspelled table (e.g. `[atuh]`) would otherwise be dropped
+/// silently, which for `[auth]` means turning authentication off. Parse with
+/// [`ProjectConfigFile::parse`], which also runs [`ProjectConfigFile::validate`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectConfigFile {
     pub name: String,
     #[serde(default = "default_room_creation_strategy")]
@@ -17,7 +22,24 @@ pub struct ProjectConfigFile {
     pub auth: Option<AuthConfig>,
 }
 
+/// An invalid project config.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectConfigError {
+    #[error("invalid TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
 impl ProjectConfigFile {
+    /// Parses a config from TOML and validates it. Use this instead of `toml::from_str`, so every
+    /// entry point applies the same checks.
+    pub fn parse(toml: &str) -> Result<Self, ProjectConfigError> {
+        let config: Self = toml::from_str(toml)?;
+        config.validate().map_err(ProjectConfigError::Invalid)?;
+        Ok(config)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.rooms == RoomCreationStrategy::AutoCreate && self.auth.is_some() {
             return Err("'auth' cannot be set when 'rooms' is 'AutoCreate'".into());
@@ -46,6 +68,7 @@ impl ProjectConfigFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     pub mode: AuthMode,
 }
@@ -69,12 +92,14 @@ pub enum Language {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypedConfig {
     pub language: Language,
     pub out: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetConfig {
     pub command: String,
     pub output: String,
@@ -82,4 +107,31 @@ pub struct TargetConfig {
 
 fn default_room_creation_strategy() -> RoomCreationStrategy {
     RoomCreationStrategy::AuthenticatedApiRequest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_misspelled_tables() {
+        let error = ProjectConfigFile::parse("name = \"app\"\n[atuh]\nmode = \"Jwt\"\n")
+            .expect_err("unknown table should be rejected");
+        assert!(error.to_string().contains("atuh"), "{error}");
+    }
+
+    #[test]
+    fn parse_runs_validation() {
+        let error = ProjectConfigFile::parse(
+            "name = \"app\"\nrooms = \"AutoCreate\"\n[auth]\nmode = \"Jwt\"\n",
+        )
+        .expect_err("auth with AutoCreate should be rejected");
+        assert!(matches!(error, ProjectConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn parse_accepts_valid_config() {
+        let config = ProjectConfigFile::parse("name = \"app\"\n[auth]\nmode = \"Jwt\"\n").unwrap();
+        assert_eq!(config.name, "app");
+    }
 }

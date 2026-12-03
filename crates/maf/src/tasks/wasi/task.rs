@@ -1,13 +1,14 @@
-use std::any::Any;
 use std::cell::{Ref, RefCell, RefMut};
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
 
 use super::gen_vec::GenIdx;
 
-pub type BoxedAnyFuture = Box<dyn Future<Output = Box<dyn Any + 'static>>>;
-pub type TaskCompletionFn = Box<dyn FnOnce(Box<dyn Any>)>;
+/// A spawned task's future. Its output is delivered through the task's join state (see
+/// [`super::runtime::JoinHandle`]), so the runtime itself only drives it to completion.
+pub type BoxedFuture = Pin<Box<dyn Future<Output = ()>>>;
 pub type TaskId = GenIdx;
 
 /// A unit of work that can be scheduled and executed by the runtime.
@@ -17,11 +18,9 @@ pub type TaskId = GenIdx;
 /// on the WASI I/O poller (the `poll(pollables[])` function) to idle and wake up the program when
 /// tasks are ready to continue execution. The mechanism to do this is [`super::Runtime::new_waker()`]
 ///
-/// This structure is meant to be used internally to keep track of the task's state (`future`) and
-/// what happens when it completes (`handler`).
+/// This structure is meant to be used internally to keep track of the task's state (`future`).
 pub struct Task {
-    pub(super) future: BoxedAnyFuture,
-    pub(super) handler: Option<TaskCompletionFn>,
+    pub(super) future: BoxedFuture,
 }
 
 /// An owning handle to a [`Task`].

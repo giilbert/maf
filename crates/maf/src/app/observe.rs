@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::app::meta::MetaKey;
 use crate::store::{SelectKey, StoreId};
-use crate::App;
+use crate::{App, User};
 
 #[derive(Debug, Default)]
 pub struct ObserveStore {
@@ -58,7 +58,18 @@ impl App {
     ) -> anyhow::Result<()> {
         let dependents = self.inner.observe.get_dependents(dependency);
 
-        let users = self.inner.state.users.read().await;
+        // Snapshot the users instead of holding the read guard across the awaits below: selects can
+        // read `users` themselves, and tokio's `RwLock` is fair, so a queued writer (a connecting
+        // user) would make that nested read wait on us forever.
+        let users: Vec<User> = self
+            .inner
+            .state
+            .users
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
         let store_dependency = match dependency {
             ObserveDepdendency::Store(store_id) => Some(self.get_any_store(store_id).await?),
             #[allow(unreachable_patterns)]
@@ -75,7 +86,7 @@ impl App {
             }
         }
 
-        for (_user_id, user) in users.iter() {
+        for user in &users {
             let mut store_updates: Vec<OneStoreUpdate<Value>> = vec![];
 
             // Indicate that the store has changed (the start of the update)

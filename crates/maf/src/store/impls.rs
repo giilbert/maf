@@ -1,7 +1,7 @@
 use core::panic;
 use std::any::{Any, TypeId};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mea::rwlock::{
     MappedRwLockReadGuard, OwnedMappedRwLockReadGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
@@ -43,6 +43,10 @@ pub struct AnyStore {
     /// Indicates whether the store's data has been modified and needs to be synchronized with
     /// clients.
     pub(crate) dirty: Arc<AtomicBool>,
+    /// Whether the store's ID is currently waiting in the app's dirty-store queue. Ensures each
+    /// store is queued at most once, so the bounded queue cannot overflow however often a store
+    /// is written between flushes.
+    pub(crate) queued: Arc<AtomicBool>,
     /// The store's data is stored as a type-erased [`RwLock`].
     pub(crate) data: Arc<RwLock<dyn Any + Send + Sync>>,
     /// Function to serialize the store's data for a given user. If serialization fails, returns a
@@ -265,11 +269,25 @@ pub trait StoreData: Send + Sync + 'static {
 }
 
 impl AnyStore {
+    /// Queues this store to have its changes sent to clients, unless it is already queued.
+    pub(crate) fn queue_update(&self, store_dirty: &tokio::sync::mpsc::Sender<StoreId>) {
+        if self.queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        // `queued` caps the queue at one entry per store, so `Full` cannot happen unless there are
+        // more stores than the queue's capacity. `Closed` only happens while the app shuts down.
+        if store_dirty.try_send(self.id).is_err() {
+            self.queued.store(false, Ordering::Release);
+        }
+    }
+
     pub fn new<T: StoreData>() -> Self {
         Self {
             id: StoreId::of::<T>(),
             name: Arc::from(T::name().as_ref()),
             dirty: Arc::new(AtomicBool::new(false)),
+            queued: Arc::new(AtomicBool::new(false)),
             data: Arc::new(RwLock::new(T::init())),
             serializer: Arc::new(|data, user| {
                 let data = data.downcast_ref::<T>().unwrap_or_else(|| {

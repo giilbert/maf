@@ -12,7 +12,6 @@ maf_schemas = { path = "../maf_schemas", features = ["error-response"] }
 anyhow = "^1.0.96"
 async-trait = "0.1.88"
 axum = { version = "0.8.3", features = ["macros", "ws"] }
-async-recursion = "1.1.1"
 async_zip = { version = "0.0.17", features = ["full"] }
 base64 = "0.22.1"
 bitflags = { version = "2.9.0", features = ["serde"] }
@@ -47,3 +46,4 @@ time = "0.3.55"
 # NOTE: The `reqwest` version must match the version used by `oauth2` to avoid dependency conflicts.
 reqwest = { version = "0.12.28", features = ["json"] }
 sha2 = "0.11.0"
+subtle = "2.6.1"

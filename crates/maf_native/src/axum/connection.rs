@@ -19,12 +19,7 @@ impl Connection {
         let id = Uuid::new_v4();
         let (mut ws_tx, mut ws_rx) = ws.split();
 
-        ws_tx
-            .send(Message::Text(
-                serde_json::to_string(&TxPacket::Handshake::<()>(ServerHandshake { id }))?.into(),
-            ))
-            .await?;
-
+        // The client speaks first; reply with exactly one handshake (as `maf_core` does).
         // TODO: Refactor this duplicated code (in maf_platform_host/../container.rs)
         match timeout(Duration::from_secs(1), ws_rx.next()).await {
             Ok(Some(Ok(Message::Text(_message)))) => {
@@ -57,25 +52,36 @@ impl Connection {
             let run = move || async move {
                 loop {
                     tokio::select! {
-                        Some(msg) = ws_rx.next() => {
+                        msg = ws_rx.next() => {
+                            let msg = match msg {
+                                Some(Ok(msg)) => msg,
+                                Some(Err(err)) => anyhow::bail!("websocket receive error: {err}"),
+                                // Client went away. Returning drops `client_send_tx`, which is how
+                                // the app learns the user disconnected.
+                                None => break,
+                            };
+
                             match msg {
-                                Ok(msg) => {
-                                    if matches!(msg, Message::Text(..) | Message::Binary(..)) {
-                                        client_send_tx
-                                            .try_send(platform_message_from_ws(msg))
-                                            .context("failed to send message to client")?;
-                                    }
+                                Message::Text(..) | Message::Binary(..) => {
+                                    forward_to_app(&client_send_tx, platform_message_from_ws(msg))
+                                        .await?;
                                 }
-                                Err(err) => anyhow::bail!("websocket receive error: {err}"),
+                                Message::Close(_) => break,
+                                // Pings are answered by axum; pongs need no handling.
+                                Message::Ping(_) | Message::Pong(_) => {}
                             }
                         }
-                        Some(packet) = server_send_rx.recv() => {
+                        packet = server_send_rx.recv() => {
+                            let Some(packet) = packet else {
+                                // The app dropped the user: close the socket.
+                                ws_tx.close().await.ok();
+                                break;
+                            };
                             ws_tx
                                 .send(ws_message_from_platform(packet))
                                 .await
                                 .context("failed to send message to websocket")?;
                         }
-                        else => break, // Both channels closed
                     }
                 }
 
@@ -83,7 +89,7 @@ impl Connection {
             };
 
             if let Err(err) = run().await {
-                tracing::error!("WebSocket connection error: {err:?}");
+                tracing::warn!(error = ?err, "websocket connection error");
             }
         });
 
@@ -99,6 +105,22 @@ impl Connection {
             },
         })
     }
+}
+
+/// How long an incoming message may wait for room in the app's queue before the client is treated
+/// as too fast (or the app as stuck) and disconnected.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Forwards a client message to the app, applying backpressure instead of disconnecting the client
+/// the moment the queue is full.
+async fn forward_to_app(
+    client_send_tx: &mpsc::Sender<PlatformMessage>,
+    message: PlatformMessage,
+) -> anyhow::Result<()> {
+    timeout(FORWARD_TIMEOUT, client_send_tx.send(message))
+        .await
+        .context("app did not accept message in time")?
+        .context("app stopped receiving messages")
 }
 
 /// Converts an axum WebSocket Message into a maf PlatformMessage, failing if the axum message is an

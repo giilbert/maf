@@ -5,7 +5,7 @@ mod response;
 
 use std::str::FromStr;
 
-use http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName, HeaderValue};
 pub use request::*;
 pub use response::*;
 use wasi::http::types::Fields;
@@ -30,8 +30,10 @@ impl_http_method_builder!(options, Method::Options);
 
 fn header_map_to_fields(headers: &HeaderMap) -> Result<Fields, wasi::http::types::HeaderError> {
     let fields = Fields::new();
+    // `iter()` yields each value of a repeated header separately, so append rather than set
+    // (which would keep only the last one).
     for (key, value) in headers.iter() {
-        fields.set(key.as_str(), &[value.as_bytes().to_vec()])?;
+        fields.append(key.as_str(), value.as_bytes())?;
     }
     Ok(fields)
 }
@@ -47,11 +49,11 @@ pub enum ConvertError {
 fn fields_to_header_map(fields: &Fields) -> Result<HeaderMap, ConvertError> {
     let mut headers = HeaderMap::new();
     for (key, value) in fields.entries() {
-        headers.insert(
+        // `append` keeps repeated headers such as `Set-Cookie`; `insert` would drop all but one.
+        // `from_bytes` keeps non-UTF-8 values intact instead of lossily rewriting them.
+        headers.append(
             HeaderName::from_str(&key).map_err(ConvertError::InvalidHeaderName)?,
-            String::from_utf8_lossy(&value)
-                .parse()
-                .map_err(ConvertError::InvalidHeaderValue)?,
+            HeaderValue::from_bytes(&value).map_err(ConvertError::InvalidHeaderValue)?,
         );
     }
     Ok(headers)

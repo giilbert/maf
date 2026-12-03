@@ -1,5 +1,5 @@
 mod admin;
-mod auth;
+pub(crate) mod auth;
 mod state;
 mod user_app;
 

@@ -1,14 +1,43 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct GlobalConfig {
     pub server_url: Option<String>,
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for GlobalConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalConfig")
+            .field("server_url", &self.server_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Writes `contents` to `path`, readable and writable only by the current user (`0600` on Unix).
+/// Used for files holding credentials. Also tightens the permissions of an existing file.
+pub fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        // `mode` only applies when the file is created, so fix up an existing file too.
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+
+    use std::io::Write;
+    options.open(path)?.write_all(contents.as_bytes())
 }
 
 impl GlobalConfig {
@@ -66,7 +95,8 @@ impl GlobalConfig {
         let config_file = Self::get_config_file()?;
         let config_data = toml::to_string(self).context("Failed to serialize config data")?;
 
-        fs::write(config_file, config_data).context("Failed to write config file")?;
+        // The config holds the CLI token.
+        write_private_file(&config_file, &config_data).context("Failed to write config file")?;
 
         Ok(())
     }

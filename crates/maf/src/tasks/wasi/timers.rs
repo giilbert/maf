@@ -3,37 +3,33 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use wasi::clocks::monotonic_clock::{self, Pollable};
+use wasi::clocks::monotonic_clock;
 
-use super::Runtime;
+use super::PollableFuture;
 
+/// A future that completes after a duration. Created by [`super::sleep`] and
+/// [`super::sleep_until`].
+#[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct SleepFuture {
-    pollable: Option<Pollable>,
+    inner: PollableFuture,
 }
 
 impl Future for SleepFuture {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.pollable.as_ref().map(|p| p.ready()).unwrap_or(true) {
-            Poll::Ready(())
-        } else {
-            Runtime::new_waker(
-                cx,
-                self.pollable.take().expect("pollable not set"),
-                Some("sleep"),
-            );
-            Poll::Pending
-        }
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.poll_ready(cx)
     }
 }
 
 impl SleepFuture {
     pub fn new(duration: Duration) -> Self {
-        let pollable = monotonic_clock::subscribe_duration(duration.as_nanos() as u64);
+        // Saturate rather than wrap: a duration longer than ~584 years is "forever" anyway.
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let pollable = monotonic_clock::subscribe_duration(nanos);
         Self {
-            pollable: Some(pollable),
+            inner: PollableFuture::new(pollable, Some("sleep")),
         }
     }
 }

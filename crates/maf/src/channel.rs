@@ -4,13 +4,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use maf_schemas::packet::{ChannelSendRx, TxPacket};
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::sync::broadcast;
 
+use crate::User;
 use crate::app::AppState;
 use crate::platform::SendError;
-use crate::User;
 
 /// A named channel that can be used to send and receive messages of type `T` between the server and
 /// the client.
@@ -106,64 +106,35 @@ impl<T: DeserializeOwned> Channel<T> {
         &mut self,
         user: Option<&User>,
     ) -> &mut broadcast::Receiver<ChannelSendRx> {
-        if self.rx.is_some() {
-            // The borrow checker doesn't know that this borrow is returned and so it interacts
-            // weirdly with the code in the else block.
-            #[allow(clippy::unnecessary_unwrap)]
-            self.rx.as_mut().expect("rx is None")
-        } else {
-            // Create the broadcast channel if it doesn't exist
-            match user {
-                // If this channel is bounded to a user, create a user-specific channel and
-                // register it to app state if it doesn't exist
-                Some(user) => {
-                    let user_id = user.meta().id;
-
-                    let does_user_channel_exist = self
-                        .state
-                        .user_rx_channels
-                        .read()
-                        .await
-                        .contains_key(&(user_id, self.name.clone()));
-
-                    // Create the user-specific channel if it doesn't exist
-                    if !does_user_channel_exist {
-                        self.state.user_rx_channels.write().await.insert(
-                            (user_id, self.name.clone()),
-                            UntypedChannelBroadcast::default(),
-                        );
-                    }
-
-                    let mut channels = self.state.user_rx_channels.write().await;
-                    let channel = channels
-                        .get_mut(&(user_id, self.name.clone()))
-                        .expect("channel should exist");
-
-                    self.rx = Some(channel.tx.subscribe());
-                }
-                // If this channel is not bounded to a user, create a global channel and register it
-                // to app state if it doesn't exist
-                None => {
-                    let does_channel_exist =
-                        self.state.channels.read().await.contains_key(&self.name);
-
-                    if !does_channel_exist {
-                        self.state
-                            .channels
-                            .write()
-                            .await
-                            .insert(self.name.clone(), UntypedChannelBroadcast::default());
-                    }
-
-                    let mut channels = self.state.channels.write().await;
-                    let channel = channels.get_mut(&self.name).expect("channel should exist");
-
-                    self.rx = Some(channel.tx.subscribe());
-                }
-            }
-
-            self.rx.as_mut().expect("rx is None")
+        if self.rx.is_none() {
+            // Look up or create the broadcast channel under a single write lock. Checking with a
+            // read lock first and inserting afterwards would let a concurrent caller insert in
+            // between, and our insert would then replace its channel and orphan its subscribers.
+            let rx = match user {
+                // A channel bound to a user gets its own per-user broadcast channel.
+                Some(user) => self
+                    .state
+                    .user_rx_channels
+                    .write()
+                    .await
+                    .entry((user.meta().id, self.name.clone()))
+                    .or_default()
+                    .tx
+                    .subscribe(),
+                None => self
+                    .state
+                    .channels
+                    .write()
+                    .await
+                    .entry(self.name.clone())
+                    .or_default()
+                    .tx
+                    .subscribe(),
+            };
+            self.rx = Some(rx);
         }
+
+        self.rx.as_mut().expect("rx was just initialized")
     }
 
     pub async fn recv(&mut self) -> Result<T, RecvError> {

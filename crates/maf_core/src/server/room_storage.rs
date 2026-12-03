@@ -336,22 +336,53 @@ impl<R: RoomHostImpl> RoomsStorage<R> {
             None
         };
 
-        let result = self.do_create_room(options).await;
+        // TODO: refactor to type level guarantee instead of runtime error
+        let pending = match should_check_pending_room {
+            Some(key_and_app) => Some((
+                key_and_app,
+                notify_signal.context("check_pending_room is Some but missing notify_signal!")?,
+            )),
+            None => None,
+        };
 
-        if let Some(key_and_app) = should_check_pending_room {
-            // TODO: refactor to type level guarantee instead of runtime error
-            let signal =
-                notify_signal.context("check_pending_room is Some but missing notify_signal!")?;
+        // Run creation and the pending-entry cleanup in their own task. If this future is dropped
+        // (client disconnect, request timeout), the work still finishes: otherwise the pending
+        // entry would never be removed, blocking that key forever, and a half-created room's
+        // container would keep running unregistered.
+        let storage = self.clone();
+        let app = options.app.clone();
+        let CreateRoomOptions {
+            creation_strategy,
+            room_key,
+            meta,
+            should_return_existing,
+            ..
+        } = options;
 
-            // Remove the room from the pending rooms set and notify any waiters that the room has
-            // been created.
-            let mut pending_room_creations = self.0.pending_room_creations.lock().await;
-            pending_room_creations.remove(&key_and_app);
-            signal.failed.store(result.is_err(), Ordering::Release);
-            signal.notify.notify_waiters();
-        }
+        tokio::spawn(async move {
+            let result = storage
+                .do_create_room(CreateRoomOptions {
+                    app: &app,
+                    creation_strategy,
+                    room_key,
+                    meta,
+                    should_return_existing,
+                })
+                .await;
 
-        result.map(Some)
+            if let Some((key_and_app, signal)) = pending {
+                // Remove the room from the pending rooms set and notify any waiters that the room
+                // has been created.
+                let mut pending_room_creations = storage.0.pending_room_creations.lock().await;
+                pending_room_creations.remove(&key_and_app);
+                signal.failed.store(result.is_err(), Ordering::Release);
+                signal.notify.notify_waiters();
+            }
+
+            result.map(Some)
+        })
+        .await
+        .context("room creation task failed")?
     }
 
     async fn do_create_room(&self, options: CreateRoomOptions<'_>) -> anyhow::Result<RoomCore<R>> {
@@ -387,6 +418,17 @@ impl<R: RoomHostImpl> RoomsStorage<R> {
 
         {
             let mut maps = self.0.maps.write().await;
+
+            // The room may already have stopped (e.g. crashed right after becoming ready). Its
+            // cleanup removes it from these maps, and may have run before we got here, so
+            // inserting it now would register a dead room forever. Checking under the `maps` lock
+            // is enough: `finished` is set before cleanup takes this lock.
+            if room_core.container().is_finished() {
+                anyhow::bail!(
+                    "room {} stopped before it could be registered",
+                    room_core.id()
+                );
+            }
 
             // Update metadata about the room in the storage maps.
             maps.rooms.insert(room_core.id(), room_core.clone());
@@ -477,14 +519,15 @@ impl<R: RoomHostImpl> RoomsStorage<R> {
     pub async fn add_key(&self, room_id: &RoomId, key: String) -> anyhow::Result<()> {
         let mut maps = self.0.maps.write().await;
 
-        // Borrow checker bad
-        let (app_org, room_creation_strategy) = {
-            let room = maps
-                .rooms
-                .get_mut(room_id)
-                .ok_or_else(|| anyhow::anyhow!("room with ID {} does not exist", room_id))?;
-            (room.app().clone(), room.bundle().config().rooms)
-        };
+        // Clone the room handle out so that the `maps` borrow ends here. `RoomCore` is a cheap
+        // handle around shared state.
+        let mut room = maps
+            .rooms
+            .get(room_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("room with ID {} does not exist", room_id))?;
+        let app_org = room.app().clone();
+        let room_creation_strategy = room.bundle().config().rooms;
 
         if maps.keys_to_rooms.contains_key(&RoomKeyAndApp {
             app_id: app_org.clone(),
@@ -511,16 +554,11 @@ impl<R: RoomHostImpl> RoomsStorage<R> {
             },
             *room_id,
         );
-        self.get(room_id)
-            .await
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "room with ID {} does not exist after adding key, this should never happen",
-                    room_id
-                )
-            })?
-            .add_key(RoomKey::Custom(key))
-            .await?;
+        // Release the maps lock before touching the room itself. Calling back into `self.get()`
+        // here (as this used to) would wait on `maps.read()` while we hold `maps.write()`, which
+        // deadlocks since tokio's `RwLock` is not re-entrant.
+        drop(maps);
+        room.add_key(RoomKey::Custom(key)).await?;
 
         Ok(())
     }

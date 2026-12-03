@@ -15,12 +15,15 @@ pub struct UserImpl {
 pub struct FutureUserImpl {
     next_user: Option<BoxedConnection>,
     channel: mpsc::Receiver<BoxedConnection>,
+    /// Set once the channel is closed and drained.
+    closed: bool,
 }
 
 impl FutureUserImpl {
     pub fn new(container_data: &mut ContainerData) -> Result<Self, bindings::ListenError> {
         Ok(Self {
             next_user: None,
+            closed: false,
             channel: container_data
                 .connection_rx
                 .take()
@@ -46,6 +49,8 @@ impl bindings::HostFutureUser for ContainerData {
                 self.update_last_activity();
                 Ok(self.resources.push(UserImpl { connection: handle })?)
             }
+            // Without this, a guest polling a closed channel would get `NotReady` forever.
+            None if future_user.closed => Err(bindings::ListenError::Closed.into()),
             None => Err(bindings::ListenError::NotReady.into()),
         }
     }
@@ -61,19 +66,36 @@ impl bindings::HostFutureUser for ContainerData {
 #[async_trait]
 impl wasmtime_wasi::p2::Pollable for FutureUserImpl {
     async fn ready(&mut self) {
-        self.next_user = self.channel.recv().await;
+        // Ready if a user is buffered or the channel is done. Never receive again while a user is
+        // buffered: that would overwrite (and drop) it.
+        if self.next_user.is_some() || self.closed {
+            return;
+        }
+        match self.channel.recv().await {
+            Some(user) => self.next_user = Some(user),
+            None => self.closed = true,
+        }
     }
 }
 
 pub struct FutureMessageImpl {
     next_message: Option<bindings::Message>,
     channel: mpsc::Receiver<bindings::Message>,
+    /// Set once the channel is closed *and* drained. (`Receiver::is_closed` is true as soon as the
+    /// senders are gone, even while messages are still buffered.)
+    closed: bool,
 }
 
 #[async_trait]
 impl wasmtime_wasi::p2::Pollable for FutureMessageImpl {
     async fn ready(&mut self) {
-        self.next_message = self.channel.recv().await;
+        if self.next_message.is_some() || self.closed {
+            return;
+        }
+        match self.channel.recv().await {
+            Some(message) => self.next_message = Some(message),
+            None => self.closed = true,
+        }
     }
 }
 
@@ -90,15 +112,14 @@ impl bindings::HostFutureMessage for ContainerData {
     ) -> Result<bindings::Message, ListenError> {
         let future_message = self.resources.get_mut(&future_message)?;
 
-        if future_message.channel.is_closed() {
-            return Err(bindings::ListenError::Closed.into());
-        }
-
+        // Hand out buffered messages before reporting the channel as closed, so the last messages
+        // sent before a disconnect are not lost.
         match future_message.next_message.take() {
             Some(handle) => {
                 self.update_last_activity();
                 Ok(handle)
             }
+            None if future_message.closed => Err(bindings::ListenError::Closed.into()),
             None => Err(bindings::ListenError::NotReady.into()),
         }
     }
@@ -145,6 +166,7 @@ impl bindings::HostUser for ContainerData {
         Ok(self.resources.push(FutureMessageImpl {
             channel: message_rx,
             next_message: None,
+            closed: false,
         })?)
     }
 

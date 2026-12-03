@@ -40,6 +40,26 @@ use crate::storage::repos::utils::DbErrorExt;
 const CSRF_COOKIE: &str = "maf_oauth_csrf_state";
 const PKCE_VERIFIER_COOKIE: &str = "maf_oauth_pkce_verifier";
 const REDIRECT_PATH_COOKIE: &str = "maf_oauth_redirect_path";
+/// Path scope for the short-lived login cookies (PKCE verifier, CSRF state, redirect path).
+/// Removing a cookie only works when the removal cookie has the same path.
+const COOKIE_PATH: &str = "/api/v1/auth";
+
+/// Returns `path` if it is safe to append to `FRONTEND_URL` as a same-origin redirect target.
+///
+/// The value comes from the user (`?redirect=`), so anything that could change the host, such as
+/// `//evil.com`, `/\evil.com`, `@evil.com` or `.evil.com`, is rejected.
+fn safe_redirect_path(path: &str) -> Option<&str> {
+    let is_safe = path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control);
+    is_safe.then_some(path)
+}
+
+/// A cookie that removes the login cookie `name` (matching the path it was set with).
+fn login_cookie_removal(name: &'static str) -> Cookie<'static> {
+    Cookie::build(name).path(COOKIE_PATH).build()
+}
 
 /// Represents an initialized OAuth client with all required endpoints set. (The `oauth2` crate uses
 /// this weird builder pattern to ensure that all variables are set before the client can be used.)
@@ -102,10 +122,11 @@ impl OAuthClients {
         OAuthClients { reqwest, google }
     }
 
-    pub fn google(&self) -> &InitializedClient {
-        self.google
-            .as_ref()
-            .expect("google oauth client is not configured")
+    /// Returns the Google OAuth client, or a 503 if Google OAuth is not configured on this server.
+    pub fn google(&self) -> Result<&InitializedClient, ErrorResponse> {
+        self.google.as_ref().ok_or_else(|| {
+            ErrorResponse::service_unavailable(Some("Google login is not configured"))
+        })
     }
 }
 
@@ -136,7 +157,7 @@ pub async fn oauth_login(
 
     let (authorize_url, csrf_state) = state
         .oauth_clients()
-        .google()
+        .google()?
         .authorize_url(CsrfToken::new_random)
         .add_scopes(GOOGLE_SCOPES.iter().map(|s| Scope::new(s.to_string())))
         .set_pkce_challenge(pkce_code_challenge)
@@ -145,7 +166,6 @@ pub async fn oauth_login(
         .url();
 
     const COOKIE_MAX_AGE: time::Duration = time::Duration::minutes(3);
-    const COOKIE_PATH: &str = "/api/v1/auth";
 
     // Store verifier + csrf state in a short-lived, HttpOnly, Secure cookie.
     let verifier_cookie =
@@ -169,8 +189,8 @@ pub async fn oauth_login(
 
     // Persist the redirect path in a cookie so that we can redirect the user back to the correct
     // page.
-    if let Some(redirect) = &query.redirect {
-        let redirect_cookie = Cookie::build((REDIRECT_PATH_COOKIE, redirect.clone()))
+    if let Some(redirect) = query.redirect.as_deref().and_then(safe_redirect_path) {
+        let redirect_cookie = Cookie::build((REDIRECT_PATH_COOKIE, redirect.to_string()))
             .http_only(true)
             .secure(true)
             .same_site(SameSite::Lax)
@@ -327,7 +347,7 @@ async fn update_database_with_user_info_inner(
         }
     };
 
-    tracing::debug!(?user, "created user");
+    tracing::debug!(user_id = ?user.id, "created user");
 
     let accounts = account::Entity::find()
         .filter(account::Column::UserId.eq(user.id))
@@ -358,7 +378,13 @@ async fn update_database_with_user_info_inner(
         .exec(txn)
         .await;
 
-        tracing::debug!(?update_account_result, "updated account for user");
+        // `account::Model` holds OAuth access/refresh tokens, so log the outcome only.
+        match &update_account_result {
+            Ok(_) => tracing::debug!(user_id = ?user.id, "updated account for user"),
+            Err(error) => {
+                tracing::warn!(user_id = ?user.id, ?error, "failed to update account for user")
+            }
+        }
     } else {
         // The user does not have a Google account linked.
 
@@ -385,7 +411,11 @@ async fn update_database_with_user_info_inner(
         .insert(txn)
         .await;
 
-        tracing::debug!(?create_account_result, "created account for user");
+        tracing::debug!(
+            user_id = ?user.id,
+            ok = create_account_result.is_ok(),
+            "created account for user"
+        );
 
         if let Err(err) = &create_account_result
             && err.is_unique_violation()
@@ -407,13 +437,16 @@ async fn update_database_with_user_info_inner(
 /// be updated with the latest data from Google.
 ///
 /// TODO: more oauth providers, account linking
-#[async_recursion::async_recursion]
-#[tracing::instrument(skip(state, options), fields(email = ?options.google_user_info.email))]
+#[tracing::instrument(skip_all)]
 async fn update_database_with_user_info(
     state: &AppState,
     options: UpdateDatabaseWithUserInfoOptions,
 ) -> Result<user::Model, OAuthErrorResponse> {
-    let user = {
+    /// Retries only happen when two logins race to create the same account, so a handful of
+    /// attempts is plenty; the cap stops a persistent conflict from looping forever.
+    const MAX_ATTEMPTS: usize = 3;
+
+    for _ in 0..MAX_ATTEMPTS {
         let txn = state
             .db()
             .begin()
@@ -423,14 +456,13 @@ async fn update_database_with_user_info(
         match update_database_with_user_info_inner(&txn, state, &options).await {
             Ok(UpdateDatabaseResult::Success(user)) => {
                 txn.commit().await.context("failed to commit transaction")?;
-                user
+                return Ok(user);
             }
             Ok(UpdateDatabaseResult::Retry) => {
                 txn.rollback()
                     .await
                     .context("failed to rollback transaction")?;
                 tracing::debug!("retrying update_database_with_user_info");
-                return update_database_with_user_info(state, options).await;
             }
             Err(err) => {
                 txn.rollback()
@@ -440,9 +472,9 @@ async fn update_database_with_user_info(
                 return Err(err);
             }
         }
-    };
+    }
 
-    Ok(user)
+    Err(anyhow::anyhow!("failed to update user info after {MAX_ATTEMPTS} attempts").into())
 }
 
 /// Creates a random string of 128 alphanumeric characters to be used as a session token.
@@ -488,7 +520,9 @@ pub async fn oauth_callback_google(
             OAuthErrorResponse::Unknown
         })?;
 
-    if csrf_cookie_value != query.state {
+    let csrf_matches: bool =
+        subtle::ConstantTimeEq::ct_eq(csrf_cookie_value.as_bytes(), query.state.as_bytes()).into();
+    if !csrf_matches {
         tracing::warn!("CSRF state mismatch on oauth callback");
         return Err(OAuthErrorResponse::Unknown);
     }
@@ -496,6 +530,7 @@ pub async fn oauth_callback_google(
     let token_response = state
         .oauth_clients()
         .google()
+        .map_err(OAuthErrorResponse::Other)?
         .exchange_code(AuthorizationCode::new(query.code.clone()))
         .set_pkce_verifier(
             jar.get(PKCE_VERIFIER_COOKIE)
@@ -521,8 +556,8 @@ pub async fn oauth_callback_google(
 
     // Clean up the short-lived cookies now that they've served their purpose.
     let jar = jar
-        .remove(Cookie::from(CSRF_COOKIE))
-        .remove(Cookie::from(PKCE_VERIFIER_COOKIE));
+        .remove(login_cookie_removal(CSRF_COOKIE))
+        .remove(login_cookie_removal(PKCE_VERIFIER_COOKIE));
 
     tracing::debug!(?token_response, "received token response from google");
 
@@ -539,7 +574,10 @@ pub async fn oauth_callback_google(
         .await
         .context("failed to parse user info from google")?;
 
-    tracing::debug!(?user_info, "received user info from google");
+    tracing::debug!(
+        email_verified = user_info.email_verified,
+        "received user info from google"
+    );
 
     // If the user's email is not verified, we cannot allow them to log in.
     if !user_info.email_verified {
@@ -561,6 +599,8 @@ pub async fn oauth_callback_google(
 
     // Loop in case the session token we generate already exists in the database (which is very
     // unlikely, but possible).
+    // Declared outside the loop so the limit actually applies across retries.
+    let mut tries_left = 5;
     let (session_token, session) = loop {
         let session_token = generate_session_token();
         // Create a new session for the user and set a cookie with the session ID.
@@ -576,12 +616,11 @@ pub async fn oauth_callback_google(
         .insert(state.db())
         .await;
 
-        let mut tries = 5;
         if let Err(err) = &create_session_result
             && err.is_unique_violation()
         {
-            tries -= 1;
-            if tries == 0 {
+            tries_left -= 1;
+            if tries_left == 0 {
                 return Err(anyhow::anyhow!("failed to create session after 5 tries").into());
             }
 
@@ -609,10 +648,12 @@ pub async fn oauth_callback_google(
         "created new session for user"
     );
 
+    // Validate again on the way out: the cookie is client-controlled too.
     let redirect_path = jar
         .get(REDIRECT_PATH_COOKIE)
-        .map(|c| c.value().to_string())
+        .and_then(|c| safe_redirect_path(c.value()).map(str::to_string))
         .unwrap_or_else(|| "/".to_string());
+    let jar = jar.remove(login_cookie_removal(REDIRECT_PATH_COOKIE));
 
     Ok((jar, Redirect::to(&format!("{frontend_url}{redirect_path}"))))
 }
@@ -730,7 +771,7 @@ pub async fn fetch_session(
         .map(|c| c.value())
         .ok_or_else(|| ErrorResponse::unauthorized(Some("Missing session token cookie")))?;
 
-    tracing::debug!(?session_token, "fetching session for user");
+    tracing::debug!("fetching session for user");
 
     // We want to update the session's expiration time if the method is a POST, but not if GET.
     let (user, _session) =
@@ -785,4 +826,32 @@ pub async fn logout(
     let jar = cookies.remove(Cookie::from(SESSION_COOKIE_NAME));
 
     Ok((jar, Json(())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_redirect_path;
+
+    #[test]
+    fn safe_redirect_path_accepts_same_origin_paths() {
+        for path in ["/", "/dashboard", "/apps/foo?tab=rooms#x"] {
+            assert_eq!(safe_redirect_path(path), Some(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn safe_redirect_path_rejects_host_changing_values() {
+        for path in [
+            "",
+            "dashboard",
+            "@evil.com",
+            ".evil.com",
+            "//evil.com",
+            "/\\evil.com",
+            "https://evil.com",
+            "/foo\nSet-Cookie: x=y",
+        ] {
+            assert_eq!(safe_redirect_path(path), None, "{path:?}");
+        }
+    }
 }

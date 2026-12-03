@@ -9,8 +9,9 @@ pub struct Model {
     pub id: Uuid,
     pub user_id: Uuid,
     pub name: String,
-    /// TODO: We should probably store the token in a hashed format instead of plaintext...
-    pub token: String,
+    /// Base64 SHA-256 of the token (see `hash_token` in the host). The plaintext token is only
+    /// ever known to its holder.
+    pub token_hash: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

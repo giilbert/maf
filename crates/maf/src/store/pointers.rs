@@ -44,12 +44,7 @@ impl<'a, T: StoreData> DerefMut for StoreWriteLock<'a, T> {
 impl<T: StoreData> Drop for StoreWriteLock<'_, T> {
     fn drop(&mut self) {
         if self.inner.dirty.swap(false, atomic::Ordering::Relaxed) {
-            self.app
-                .inner
-                .state
-                .store_dirty
-                .try_send(self.inner.id)
-                .expect("failed to mark store as dirty: too many updates");
+            self.inner.queue_update(&self.app.inner.state.store_dirty);
         }
     }
 }
@@ -84,19 +79,15 @@ impl<T: StoreData> DerefMut for OwnedStoreWriteLock<T> {
 
 impl<T: StoreData> Drop for OwnedStoreWriteLock<T> {
     fn drop(&mut self) {
-        // TODO: Is there a race condition here?
         if self
             .store
             .inner
             .dirty
             .swap(false, atomic::Ordering::Relaxed)
         {
-            self.app
+            self.store
                 .inner
-                .state
-                .store_dirty
-                .try_send(self.store.inner.id)
-                .expect("failed to mark store as dirty: too many updates");
+                .queue_update(&self.app.inner.state.store_dirty);
         }
     }
 }

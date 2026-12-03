@@ -143,8 +143,9 @@ impl RoomHostImpl for DevServerHost {
                 name: id.app.clone(),
                 config: Some(toml::to_string_pretty(&self.project_config()).unwrap()),
                 api_client_id: "dev-server".to_string(),
-                api_secret: "dev-server-secret".to_string(),
             },
+            // The dev server accepts any credentials (see `validate_api_key`).
+            maf_core::server::hash_api_secret("dev-server-secret"),
         )?;
 
         Ok(Some(app))

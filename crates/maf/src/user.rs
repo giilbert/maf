@@ -52,6 +52,9 @@ pub enum UserNextMessageError {
     Deserialize(#[from] serde_json::Error),
     #[error("failed to listen for message")]
     Listen(#[from] platform::ListenError),
+    /// The client sent a binary WebSocket message. Only text (JSON) messages are supported.
+    #[error("binary messages are not supported ({len} bytes received)")]
+    UnsupportedBinary { len: usize },
 }
 
 impl User {
@@ -110,7 +113,9 @@ impl User {
                 platform::Message::Text(text) => {
                     serde_json::from_str(&text).map_err(UserNextMessageError::Deserialize)?
                 }
-                platform::Message::Binary(data) => todo!("handle binary messages: {data:?}"),
+                platform::Message::Binary(data) => {
+                    return Err(UserNextMessageError::UnsupportedBinary { len: data.len() });
+                }
             },
         })
     }

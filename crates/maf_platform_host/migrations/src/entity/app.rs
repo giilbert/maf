@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::org;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, DeriveEntityModel)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, DeriveEntityModel)]
 #[sea_orm(table_name = "app")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -13,7 +13,24 @@ pub struct Model {
     pub updated_at: chrono::NaiveDateTime,
     pub config: Option<String>,
     pub api_client_id: String,
-    pub api_secret: String,
+    /// Hash of the API secret (see `maf_core::server::hash_api_secret`). Never serialized, so
+    /// returning this model from an API cannot leak it.
+    #[serde(skip)]
+    pub api_secret_hash: String,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("org_id", &self.org_id)
+            .field("updated_at", &self.updated_at)
+            .field("config", &self.config)
+            .field("api_client_id", &self.api_client_id)
+            .field("api_secret_hash", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

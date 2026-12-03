@@ -10,6 +10,10 @@ anyhow = "^1.0.96"
 axum = { version = "0.8.3", features = ["macros", "ws"] }
 base64 = "0.22.1"
 biscuit = "0.7.0"
+hmac = "0.12.1"
+sha2 = "0.10.9"
+subtle = "2.6.1"
+chrono = { version = "0.4.40", default-features = false }
 bytes = "1.10.1"
 futures-util = "0.3.31"
 rand = "0.9.1"

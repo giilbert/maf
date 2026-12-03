@@ -2,15 +2,18 @@ use anyhow::Context;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 
+use crate::api::auth::oauth::hash_token;
 use crate::storage::db::{org, org_member, token, user};
 
+/// Finds the user owning the CLI token `token`. Tokens are stored hashed, so this looks up the
+/// token's hash.
 pub async fn get_token_user(
     conn: &impl ConnectionTrait,
     token: &str,
 ) -> anyhow::Result<Option<user::Model>> {
     Ok(user::Entity::find()
         .left_join(token::Entity)
-        .filter(token::Column::Token.eq(token))
+        .filter(token::Column::TokenHash.eq(hash_token(token)))
         .one(conn)
         .await?)
 }

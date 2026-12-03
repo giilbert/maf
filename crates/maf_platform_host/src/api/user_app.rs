@@ -3,7 +3,7 @@ use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
 use chrono::Utc;
-use maf_schemas::apps::{CreateUserAppRequest, UpdateUserAppRequest};
+use maf_schemas::apps::{AppCredentials, CreateUserAppRequest, UpdateUserAppRequest};
 use maf_schemas::error::ErrorResponse;
 use maf_schemas::project_config::ProjectConfigFile;
 use sea_orm::ActiveValue::Set;
@@ -30,6 +30,7 @@ pub fn create_user_app_router(state: AppState) -> Router<AppState> {
             get(get_app).delete(delete_app).post(update_app),
         )
         .route("/{app_name}/deployments", post(upload_app_bundle))
+        .route("/{app_name}/credentials", post(rotate_app_credentials))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             authenticate_user_request,
@@ -69,6 +70,14 @@ async fn create_user_app(
         )));
     }
 
+    // Validate here too: an invalid stored config would otherwise only surface when the app is
+    // first loaded.
+    if let Some(config) = &user_app.config {
+        ProjectConfigFile::parse(config).map_err(|e| {
+            ErrorResponse::bad_request(Some(&format!("Invalid project config: {e}")))
+        })?;
+    }
+
     // TODO: configure organizations
     let org = crate::storage::repos::org_repo::get_default_org_of_user(state.db(), user.id())
         .await?
@@ -85,7 +94,9 @@ async fn create_user_app(
             updated_at: Set(Utc::now().naive_utc()),
             config: Set(user_app.config),
             api_client_id: Set(api_client_id),
-            api_secret: Set(api_secret),
+            // Only the hash is stored. Nobody learns this initial secret: the owner gets a usable
+            // one from the credentials route, which rotates it.
+            api_secret_hash: Set(maf_core::server::hash_api_secret(&api_secret)),
         },
     )
     .await
@@ -128,10 +139,16 @@ async fn upload_app_bundle(
         None => return Err(ErrorResponse::not_found(Some("App not found."))),
     };
 
-    let app_config = app
-        .config
-        .and_then(|config| toml::from_str::<ProjectConfigFile>(&config).ok())
-        .unwrap_or_else(|| ProjectConfigFile::default_for(&app.name));
+    // Never fall back to the default config on a parse error: that would silently drop settings
+    // such as `[auth]`.
+    let app_config = match &app.config {
+        Some(config) => ProjectConfigFile::parse(config).map_err(|e| {
+            ErrorResponse::bad_request(Some(&format!(
+                "The app's stored config is invalid, update it first: {e}"
+            )))
+        })?,
+        None => ProjectConfigFile::default_for(&app.name),
+    };
 
     let body = body.into_data_stream();
     state
@@ -141,6 +158,41 @@ async fn upload_app_bundle(
         .map_err(|e| e.error_response())?;
 
     Ok(())
+}
+
+/// **POST** `/api/v1/apps/{app}/credentials`
+///
+/// Generates a new API secret for the app and returns it with the client ID. Only a hash of the
+/// secret is stored, so this response is the only time it is ever available; the previous secret
+/// stops working immediately.
+async fn rotate_app_credentials(
+    State(state): State<AppState>,
+    user: AuthedUser,
+    Path(app_name): Path<String>,
+) -> Result<Json<AppCredentials>, ErrorResponse> {
+    let org = org_repo::get_default_org_of_user(state.db(), user.id())
+        .await?
+        .ok_or_else(|| ErrorResponse::not_found(Some("No default org found.")))?;
+
+    let app = app_repo::get_app_by_name_and_org_id(state.db(), &app_name, org.id)
+        .await?
+        .ok_or_else(|| ErrorResponse::not_found(Some("App not found.")))?;
+
+    let (_, api_secret) = app::generate_api_client_id_and_secret();
+    let api_client_id = app.api_client_id.clone();
+
+    let mut app_model: app::ActiveModel = app.into();
+    app_model.api_secret_hash = Set(maf_core::server::hash_api_secret(&api_secret));
+    app_model.updated_at = Set(Utc::now().naive_utc());
+    app_model.update(state.db()).await?;
+
+    // The cached app holds the old hash.
+    state.invalidate_app_cache(&org.slug, &app_name).await;
+
+    Ok(Json(AppCredentials {
+        api_client_id,
+        api_secret,
+    }))
 }
 
 /// **POST** `/api/v1/apps/{org}/{app}`
@@ -169,15 +221,9 @@ async fn update_app(
             )));
         }
 
-        toml::from_str::<ProjectConfigFile>(config)
-            .map_err(|_| ErrorResponse::bad_request(Some("Invalid project config")))?
-            .validate()
-            .map_err(|e| {
-                ErrorResponse::bad_request(Some(&format!(
-                    "Failed to validate project config: {}",
-                    e
-                )))
-            })?;
+        ProjectConfigFile::parse(config).map_err(|e| {
+            ErrorResponse::bad_request(Some(&format!("Invalid project config: {e}")))
+        })?;
     }
 
     let mut app_model: app::ActiveModel = app.into();
@@ -187,6 +233,9 @@ async fn update_app(
     }
 
     let updated_app = app_model.update(state.db()).await?;
+    state
+        .invalidate_app_cache(&org.slug, &updated_app.name)
+        .await;
 
     Ok(Json(updated_app))
 }
@@ -222,6 +271,7 @@ async fn delete_app(
     };
 
     app.clone().delete(state.db()).await?;
+    state.invalidate_app_cache(&org.slug, &app.name).await;
     match state.bundle_storage().delete_app_bundle(app.id).await {
         Ok(_) | Err(BundleError::FileNotFound) => (),
         Err(e) => return Err(ErrorResponse::from(e)),

@@ -73,10 +73,16 @@ impl AppState {
         db_options.connect_timeout(Duration::from_secs(5));
 
         let db = sea_orm::Database::connect(db_options).await?;
-        tracing::info!("Connected to database `{}`", database_url);
+        // `DATABASE_URL` embeds the password, so never log it.
+        tracing::info!("connected to database");
 
         let environment = dotenvy::var("ENVIRONMENT")
-            .or_else(|_| Ok("development".to_string()))
+            .or_else(|_| {
+                tracing::warn!(
+                    "ENVIRONMENT not set, defaulting to `development` (API-key checks disabled, self-signup allowed)"
+                );
+                Ok::<_, anyhow::Error>("development".to_string())
+            })
             .and_then(|s| match s.to_lowercase().as_str() {
                 "development" => Ok(Environment::Development),
                 "production" => Ok(Environment::Production),
@@ -176,9 +182,8 @@ impl AppState {
             }
 
             tracing::info!(
-                "Creating default admin user with username `{}` and token `{}`",
-                default_admin_username,
-                default_admin_token
+                username = %default_admin_username,
+                "creating default admin user"
             );
 
             self.db()
@@ -202,7 +207,7 @@ impl AppState {
                             id: Set(Uuid::new_v4()),
                             user_id: Set(user.id),
                             name: Set("default".to_string()),
-                            token: Set(default_admin_token),
+                            token_hash: Set(oauth::hash_token(&default_admin_token)),
                         }
                         .insert(txn)
                         .await
@@ -224,7 +229,11 @@ impl AppState {
                 // We sleep after deleting expired tokens as our servers can be very very
                 // short-lived.
                 const DELETE_EXPIRED_TOKENS_INTERVAL: Duration = Duration::from_mins(15);
-                tokio::time::sleep(DELETE_EXPIRED_TOKENS_INTERVAL).await;
+                tokio::select! {
+                    () = tokio::time::sleep(DELETE_EXPIRED_TOKENS_INTERVAL) => {}
+                    // Stop with the server instead of running a cleanup mid-shutdown.
+                    () = state.cancel_token().cancelled() => break,
+                }
             }
         });
 
@@ -249,7 +258,7 @@ impl AppState {
 
             let now = utils::now_as_secs();
 
-            if now - last_activity > timeout {
+            if now.saturating_sub(last_activity) > timeout {
                 break;
             }
 
@@ -258,6 +267,30 @@ impl AppState {
 
         tracing::info!("Shutting down server due to inactivity");
         self.0.cancel_server.cancel();
+    }
+
+    /// Drops the cached [`App`] for `org`/`app`, so the next lookup reloads it from the database.
+    /// Must be called whenever an app's row changes or is deleted.
+    pub async fn invalidate_app_cache(&self, org_slug: &str, app_name: &str) {
+        let key = AppNameAndOrgSlug {
+            app: app_name.to_string(),
+            org: org_slug.to_string(),
+        };
+        self.0.app_cache.lock().await.remove(&key);
+    }
+
+    /// Drops every cached [`App`] belonging to the org `org_slug` (for example after the org, and
+    /// with it all of its apps, was deleted).
+    pub async fn invalidate_org_app_cache(&self, org_slug: &str) {
+        let mut app_cache = self.0.app_cache.lock().await;
+        let keys: Vec<_> = app_cache
+            .iter()
+            .map(|(key, _)| key.clone())
+            .filter(|key| key.org == org_slug)
+            .collect();
+        for key in keys {
+            app_cache.remove(&key);
+        }
     }
 
     pub fn update_last_activity(&self) {
@@ -318,8 +351,8 @@ impl RoomHostImpl for AppState {
                         name: e.name,
                         config: e.config,
                         api_client_id: e.api_client_id,
-                        api_secret: e.api_secret,
                     },
+                    e.api_secret_hash,
                 )
                 .context("failed to deserialize app from database")
             })

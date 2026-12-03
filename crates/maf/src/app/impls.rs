@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -117,12 +117,14 @@ impl App {
     /// The main loop of the application. This function will run indefinitely, accepting user
     /// connections and handling messages until the application is terminated.
     async fn handle_connections(self) -> anyhow::Result<()> {
-        // TODO: handle errors
         loop {
-            let user = User::new(
-                self.inner.state.clone(),
-                self.inner.platform.next_user().await?,
-            );
+            let raw_user = match self.inner.platform.next_user().await {
+                Ok(raw_user) => raw_user,
+                // The platform stopped sending users (e.g. the room is shutting down).
+                Err(ListenError::Closed) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let user = User::new(self.inner.state.clone(), raw_user);
 
             // Listen for messages from the user and handle them
             let app = self.clone();
@@ -212,7 +214,11 @@ impl App {
 
     async fn handle_hook_requests(self) -> anyhow::Result<()> {
         loop {
-            let request_raw = self.inner.platform.next_hook_request().await?;
+            let request_raw = match self.inner.platform.next_hook_request().await {
+                Ok(request_raw) => request_raw,
+                Err(ListenError::Closed) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
             let request = HookRequest::new(self.inner.state.clone(), request_raw)?;
 
             let app = self.clone();
@@ -309,7 +315,6 @@ impl App {
     /// work, such as in .background tasks
     pub async fn flush_all_store_changes(&self) -> anyhow::Result<()> {
         let mut store_dirty_rx = self.inner.store_dirty_rx.write().await;
-        let mut has_updated = HashSet::with_capacity(64);
 
         loop {
             let store_id = match store_dirty_rx.try_recv() {
@@ -320,11 +325,18 @@ impl App {
                 }
             };
 
-            if has_updated.contains(&store_id) {
-                continue;
+            // `queued` lets each store into the channel at most once until it is cleared here, so
+            // every ID received has unflushed changes, including one written again during its own
+            // flush below. Do not skip repeats: that would leave `queued` set and stop all later
+            // updates for the store.
+            //
+            // Clear `queued` before flushing, so a write made during the flush queues again.
+            if let Some(store) = self.inner.state.stores.read().await.get(&store_id) {
+                store
+                    .queued
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
             self.flush_store_change(&store_id).await?;
-            has_updated.insert(store_id);
         }
 
         Ok(())
@@ -424,9 +436,11 @@ impl App {
             }
         });
 
-        self.handle_connections()
-            .await
-            .expect("failed to handle connections");
+        // A listen error ends the connection loop but not the app: the background task and
+        // already-connected users keep running.
+        if let Err(e) = self.handle_connections().await {
+            println!("failed to handle connections: {e}");
+        }
 
         if let Some(background) = background
             && let Err(e) = background.await

@@ -43,6 +43,11 @@ impl_error_status!(
 );
 impl_error_status!(conflict, CONFLICT, "Conflict");
 impl_error_status!(bad_gateway, BAD_GATEWAY, "Bad Gateway");
+impl_error_status!(
+    service_unavailable,
+    SERVICE_UNAVAILABLE,
+    "Service Unavailable"
+);
 
 impl IntoResponse for ErrorResponse {
     fn into_response(self) -> Response {

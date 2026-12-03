@@ -167,7 +167,7 @@ pub struct RoomKeyAndApp {
 ///
 /// Used by:
 /// - GET `/api/v1/apps/{org_slug}/{app_name}/rooms`
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRoomInfo {
     pub id: RoomId,
@@ -175,6 +175,17 @@ pub struct ServiceRoomInfo {
     /// A secret used for signing and verifying JWT payloads.
     pub secret: String,
     pub meta: BTreeMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ServiceRoomInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceRoomInfo")
+            .field("id", &self.id)
+            .field("keys", &self.keys)
+            .field("secret", &"<redacted>")
+            .field("meta", &self.meta)
+            .finish()
+    }
 }
 
 pub const MAX_ROOM_KEY_LENGTH: usize = 128;
@@ -197,13 +208,34 @@ pub struct ServiceCreateRoomOptions {
 /// An instance of an application returned from the Platform API.
 ///
 /// This is the serialized representation of an App! `maf_core` has
+///
+/// It never contains the app's API secret: only a hash of it is stored, and the secret itself is
+/// returned once, when it is (re)generated (see [`AppCredentials`]).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct App {
     pub id: Uuid,
     pub name: String,
     pub config: Option<String>,
     pub api_client_id: String,
+}
+
+/// Freshly generated service credentials for an app (`MAF_CLIENT_ID` / `MAF_CLIENT_SECRET`).
+///
+/// Returned by POST `/api/v1/apps/{app_name}/credentials`, which rotates the secret: this is the
+/// only time the secret is ever sent, and any previous secret stops working.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AppCredentials {
+    pub api_client_id: String,
     pub api_secret: String,
+}
+
+impl std::fmt::Debug for AppCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppCredentials")
+            .field("api_client_id", &self.api_client_id)
+            .field("api_secret", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Public information about a room.

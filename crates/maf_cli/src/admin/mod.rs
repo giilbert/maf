@@ -52,7 +52,7 @@ pub async fn handle_commands(context: &mut Context, command: AdminCommands) -> a
 }
 
 async fn list_users(context: &Context) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let users = context
         .get::<Vec<UserWithOrgsAdminView>>("/api/v1/admin/users")
@@ -99,7 +99,7 @@ async fn create_user(
     username: &str,
     email: String,
 ) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let payload = maf_schemas::admin::CreateUser {
         name: name.to_string(),
@@ -127,7 +127,7 @@ async fn create_user(
 }
 
 async fn delete_user(context: &Context, user_id: &str) -> anyhow::Result<()> {
-    context.assert_token();
+    context.assert_token()?;
 
     let url = format!("/api/v1/admin/users/{user_id}");
     let res = context

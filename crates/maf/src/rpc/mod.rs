@@ -131,7 +131,7 @@ pub enum RpcError {
     #[error("rpc method `{0}` not found")]
     MethodNotFound(String),
     #[error("rpc function in `{0}` error: {1}")]
-    FunctionError(String, anyhow::Error),
+    FunctionError(String, #[source] anyhow::Error),
 
     #[error("rpc response serialization error: {0}")]
     ResponseSerializationError(#[from] serde_json::Error),
@@ -139,7 +139,7 @@ pub enum RpcError {
     ResponseError(#[from] SendError),
 
     #[error("rpc params in `{0}` error: {1}")]
-    ParamsError(String, ParamsError),
+    ParamsError(String, #[source] ParamsError),
 
     #[error("other error: {0}")]
     Other(#[from] anyhow::Error),
@@ -147,8 +147,8 @@ pub enum RpcError {
     #[error("state error: {0}")]
     State(#[from] LocalStateError),
 
-    #[error("infalliable error: {0}")]
-    Infalliable(#[from] std::convert::Infallible),
+    #[error("infallible error: {0}")]
+    Infallible(#[from] std::convert::Infallible),
 }
 
 impl RpcStore {

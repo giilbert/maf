@@ -87,7 +87,7 @@ pub async fn get_app_by_service_account(
     let app = app::Entity::find()
         .find_also_related(org::Entity)
         .filter(app::Column::ApiClientId.eq(client_id))
-        .filter(app::Column::ApiSecret.eq(secret))
+        .filter(app::Column::ApiSecretHash.eq(maf_core::server::hash_api_secret(secret)))
         .filter(org::Column::Slug.eq(org_slug))
         .one(conn)
         .await?;

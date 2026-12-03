@@ -7,7 +7,6 @@ use axum::extract::WebSocketUpgrade;
 use axum::extract::ws::{Message, WebSocket};
 use axum::response::Response;
 use base64::Engine;
-use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use maf_schemas::apps::ConnectQueryParams;
@@ -53,7 +52,6 @@ struct TakeableConnection {
 pub enum ConnectionCommand {
     Close,
     Send(bindings::Message),
-    SendPong(Bytes),
 }
 
 impl WsConnection {
@@ -143,6 +141,8 @@ impl WsConnection {
                 tracing::debug!("got close frame: {close_frame:?}");
                 return Ok(());
             }
+            // Unsolicited pongs are allowed by RFC 6455 and must not kill the connection.
+            Message::Pong(_) => {}
             _ => anyhow::bail!("invalid message type"),
         };
 
@@ -160,14 +160,16 @@ impl WsConnection {
             .take()
             .context("Connection.run() called multiple times")?;
 
-        let commands = self.shared.command_tx.clone();
-
         loop {
             tokio::select! {
                 message = &mut takeable.raw_ws_rx.next() => {
                     match message {
                         Some(Ok(Message::Ping(frame))) => {
-                            commands.send(ConnectionCommand::SendPong(frame)).await?;
+                            // Reply directly: routing this through `command_tx` (which only this
+                            // loop drains) deadlocks once that channel is full.
+                            if let Err(error) = takeable.raw_ws_tx.send(Message::Pong(frame)).await {
+                                tracing::warn!(?error, "failed to send WebSocket pong");
+                            }
                         }
                         Some(Ok(message)) => {
                             self.handle_websocket_message(&takeable.message_tx, message).await?;
@@ -187,11 +189,6 @@ impl WsConnection {
                                 tracing::warn!("an error occurred sending WebSocket message: {error:?}");
                             }
                         },
-                        Some(ConnectionCommand::SendPong(frame)) => {
-                            if let Err(error) = takeable.raw_ws_tx.send(Message::Pong(frame)).await {
-                                tracing::warn!("an error occurred sending WebSocket message: {error:?}");
-                            }
-                        }
                     }
                 }
             }
@@ -294,8 +291,10 @@ pub fn get_auth_data<R: RoomHostImpl>(
     app: &App,
     room: &RoomCore<R>,
 ) -> Result<Option<serde_json::Value>, ErrorResponse> {
+    // Never log the token or auth payload themselves: they are bearer credentials / user data.
     tracing::debug!(
-        query_params = ?query_params,
+        has_token = query_params.token.is_some(),
+        has_auth = query_params.auth.is_some(),
         "extracting auth data from query parameters"
     );
     if let Some(token) = &query_params.token {
@@ -321,8 +320,6 @@ pub fn get_auth_data<R: RoomHostImpl>(
             let decoded: serde_json::Value = serde_json::from_slice(&decoded).map_err(|e| {
                 ErrorResponse::bad_request(Some(&format!("failed to parse token: {}", e)))
             })?;
-
-            tracing::debug!("decoded auth data: {:?}", decoded);
 
             Ok(Some(decoded))
         }
@@ -351,8 +348,9 @@ pub async fn do_ws_upgrade<R: RoomHostImpl>(
 ) -> Response {
     ws.on_upgrade(|ws| async move {
         tracing::debug!(
-            auth = ?auth_data,
-            "connecting websocket to room {}", room.id()
+            room_id = %room.id(),
+            authenticated = auth_data.is_some(),
+            "connecting websocket to room"
         );
 
         let try_init = |ws: WebSocket, room: RoomCore<R>| async move {

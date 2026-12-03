@@ -1,6 +1,6 @@
 use clap::Subcommand;
 
-use crate::{pretty, Context};
+use crate::{Context, pretty};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AuthCommands {
@@ -63,7 +63,9 @@ fn handle_logout(context: &mut Context, _command: AuthCommands) -> anyhow::Resul
 
 fn handle_status(context: &mut Context, _command: AuthCommands) -> anyhow::Result<()> {
     if let Some(token) = &context.global_config.token {
-        pretty::info!("You are logged in with token: {}...", &token[..8]);
+        // `chars().take` rather than slicing: short or non-ASCII tokens must not panic.
+        let prefix: String = token.chars().take(8).collect();
+        pretty::info!("You are logged in with token: {}...", prefix);
     } else {
         pretty::info!("You are not logged in.");
     }

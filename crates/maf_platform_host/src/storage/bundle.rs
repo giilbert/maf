@@ -1,17 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Context;
 use async_zip::error::ZipError;
 use async_zip::tokio::read::seek::ZipFileReader;
 use bytes::Bytes;
-use futures_util::{AsyncReadExt, Stream, StreamExt, TryStreamExt};
+use futures_util::{AsyncReadExt, Stream, StreamExt};
 use maf_core::server::Bundle;
 use maf_schemas::error::ErrorResponse;
 use maf_schemas::project_config::ProjectConfigFile;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncBufRead, AsyncSeek, BufReader};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -57,59 +55,93 @@ impl BundleStorage {
         Ok(Self { storage_dir })
     }
 
+    /// Stores an uploaded bundle for `app_id`, replacing the current one only once the upload is
+    /// complete and validated.
+    ///
+    /// The upload is written to a temporary file next to the live bundle and renamed over it at
+    /// the end, so a failed, oversized or invalid upload never breaks the running deployment or
+    /// leaves a partial file behind.
     pub async fn upload_bundle(
         &self,
         app_config: ProjectConfigFile,
         app_id: Uuid,
         stream: impl Stream<Item = Result<Bytes, axum::Error>>,
     ) -> Result<(), BundleError> {
-        tokio::pin!(stream);
-
         let path = self.storage_dir.join(app_id.to_string());
-        let mut file = fs::File::create(&path).await?;
+        let temp_path = self
+            .storage_dir
+            .join(format!("{app_id}.upload-{}", Uuid::new_v4()));
 
-        const MAX_SIZE: usize = 20 * 1024 * 1024; // 20 MB
-        let mut size = 0;
+        let result = self
+            .write_and_validate_upload(app_config, &temp_path, stream)
+            .await;
+        let result = match result {
+            Ok(()) => fs::rename(&temp_path, &path).await.map_err(BundleError::Io),
+            Err(e) => Err(e),
+        };
 
-        let (abort_tx, mut abort_rx) = mpsc::channel::<()>(1);
-
-        let mut reader = tokio_util::io::StreamReader::new(
-            stream
-                .map(|item| item.map_err(|_| BundleError::InvalidZip))
-                .inspect_ok(|item| {
-                    size += item.len();
-                    if size > MAX_SIZE {
-                        abort_tx.try_send(()).ok();
-                    }
-                }),
-        );
-
-        tokio::select! {
-            result = tokio::io::copy(&mut reader, &mut file) => {
-                result?;
-            },
-            _ = abort_rx.recv() => {
-                return Err(BundleError::FileTooLarge);
-            }
+        if result.is_err()
+            && let Err(error) = fs::remove_file(&temp_path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(?error, path = %temp_path.display(), "failed to remove failed upload");
         }
 
-        // Reopen the file to read from the beginning
-        file = fs::File::open(path).await?;
+        result
+    }
+
+    async fn write_and_validate_upload(
+        &self,
+        app_config: ProjectConfigFile,
+        temp_path: &Path,
+        stream: impl Stream<Item = Result<Bytes, axum::Error>>,
+    ) -> Result<(), BundleError> {
+        const MAX_SIZE: usize = 20 * 1024 * 1024; // 20 MB
+
+        let mut file = fs::File::create(temp_path).await?;
+
+        // Enforce the size limit inside the stream, so the copy fails as soon as it is exceeded.
+        let mut size = 0;
+        let reader = tokio_util::io::StreamReader::new(stream.map(|item| {
+            let item = item.map_err(|_| BundleError::InvalidZip)?;
+            size += item.len();
+            if size > MAX_SIZE {
+                return Err(BundleError::FileTooLarge);
+            }
+            Ok(item)
+        }));
+        tokio::pin!(reader);
+
+        if let Err(error) = tokio::io::copy(&mut reader, &mut file).await {
+            // Recover our own error (wrapped in an `io::Error` by `StreamReader`).
+            return Err(
+                match error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<BundleError>())
+                {
+                    Some(BundleError::FileTooLarge) => BundleError::FileTooLarge,
+                    Some(BundleError::InvalidZip) => BundleError::InvalidZip,
+                    _ => BundleError::Io(error),
+                },
+            );
+        }
+        file.sync_all().await?;
+        drop(file);
 
         // Validate that the uploaded file is a valid zip and contains the expected contents,
         // without reading the potentially large WASM module data.
+        let file = fs::File::open(temp_path).await?;
         match self
-            .load_bundle_from_zip_reader(
-                app_config,
-                BufReader::new(file),
-                // Validate that the WASM file is present without reading the potentially large WASM
-                // module data.
-                false,
-            )
+            .load_bundle_from_zip_reader(app_config, BufReader::new(file), false)
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) => Err(BundleError::InvalidZip).context(e)?,
+            // Any parse failure here means the client sent a bad bundle: report a 400, not a 500.
+            Err(BundleError::FileTooLarge) => Err(BundleError::FileTooLarge),
+            Err(error) => {
+                tracing::debug!(?error, "uploaded bundle failed validation");
+                Err(BundleError::InvalidZip)
+            }
         }
     }
 
@@ -214,13 +246,6 @@ impl BundleStorage {
         self.load_bundle_from_zip_reader(app_config, &mut file, true)
             .await
             .map(|bundle| bundle.ok_or(BundleError::FileNotFound))?
-    }
-
-    pub async fn load_test_app(&self) -> anyhow::Result<Bundle> {
-        // const PATH: &str = "target/wasm32-wasip2/debug/example_basic.wasm";
-        // let bytes = Arc::from(tokio::fs::read(PATH).await?),
-        // Ok(Bundle)
-        todo!();
     }
 
     pub async fn delete_app_bundle(&self, app_id: Uuid) -> Result<(), BundleError> {

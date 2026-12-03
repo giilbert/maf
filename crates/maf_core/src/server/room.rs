@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::Context;
 use biscuit::jwa::SignatureAlgorithm;
 use biscuit::jws::Secret;
-use biscuit::{ClaimsSet, JWT};
+use biscuit::{ClaimPresenceOptions, ClaimsSet, JWT, Presence, TemporalOptions, ValidationOptions};
 use maf_schemas::apps::{
     AppNameAndOrgSlug, MetaEntryMap, MetaVisibility, RoomCreationStrategy, RoomId, RoomKey,
     generate_room_secret,
@@ -32,6 +32,9 @@ use crate::server::room_storage::RoomsStorage;
 use crate::wasi::HookRequest;
 use crate::wasi::bindings::{self, HookRequestCaller, HookRequestInit};
 use crate::{Connection, Container, ContainerResourceStats, ContainerRuntime};
+
+/// Leeway allowed for clock differences between the signer of a room JWT and this server.
+const JWT_CLOCK_SKEW_SECS: i64 = 30;
 
 /// A trait representing external logic for managing a MAF room.
 ///
@@ -126,7 +129,6 @@ pub struct RoomCore<R: RoomHostImpl> {
     inner: Arc<RoomCoreInner<R>>,
 }
 
-#[derive(Debug)]
 struct RoomCoreInner<R: RoomHostImpl> {
     /// A reference to the host's (the server driving this room) API for managing the room.
     #[allow(dead_code)] // TODO: remove this if host is used
@@ -146,6 +148,21 @@ struct RoomCoreInner<R: RoomHostImpl> {
     /// The bundle associated with the room, which contains metadata and the WASM module needed to
     /// run the room's container.
     bundle: Bundle,
+}
+
+impl<R: RoomHostImpl> Debug for RoomCoreInner<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The room secret signs JWTs, so it must never end up in logs.
+        f.debug_struct("RoomCoreInner")
+            .field("host", &self.host)
+            .field("id", &self.id)
+            .field("app", &self.app)
+            .field("keys", &self.keys)
+            .field("secret", &"<redacted>")
+            .field("container", &self.container)
+            .field("bundle", &self.bundle)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,9 +238,12 @@ impl<R: RoomHostImpl> RoomCore<R> {
 
         // TODO: let users specify a timeout
         const ROOM_INIT_TIMEOUT: Duration = Duration::from_secs(15);
-        room.ready(ROOM_INIT_TIMEOUT)
-            .await
-            .context("room did not become ready within the timeout")?;
+        if let Err(error) = room.ready(ROOM_INIT_TIMEOUT).await {
+            // The container task is already running: stop it, or it lingers until the idle
+            // timeout even though nobody can reach this room.
+            room.container().stop();
+            return Err(error.context("room did not become ready within the timeout"));
+        }
 
         host.timing_room_create(room.id(), &logging_name, start.elapsed())
             .await
@@ -351,14 +371,20 @@ impl<R: RoomHostImpl> RoomCore<R> {
         );
         self.container().send_hook_request(request).await?;
 
-        match tokio::time::timeout(std::time::Duration::from_secs(5), message_rx).await? {
-            Ok(response) => {
-                tracing::info!("hook response: {:?}", response);
+        const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+        match tokio::time::timeout(HOOK_TIMEOUT, message_rx).await {
+            Ok(Ok(response)) => {
+                // The body is user data, so don't log it above debug.
+                tracing::debug!("received hook response");
                 Ok(response)
+            }
+            Ok(Err(_)) => {
+                tracing::info!("hook request dropped without a response");
+                anyhow::bail!("room dropped the hook request without responding");
             }
             Err(_) => {
                 tracing::info!("hook response timed out");
-                anyhow::bail!("failed to receive hook response");
+                anyhow::bail!("hook response timed out after {HOOK_TIMEOUT:?}");
             }
         }
     }
@@ -384,6 +410,23 @@ impl<R: RoomHostImpl> RoomCore<R> {
         if !audience.is_some_and(|aud| aud.contains(&room_id)) {
             anyhow::bail!("invalid audience in JWT");
         }
+
+        // Reject expired or not-yet-valid tokens. `exp` is required: the SDK always sets one, and a
+        // token without it would be valid forever.
+        payload
+            .registered
+            .validate(ValidationOptions {
+                claim_presence_options: ClaimPresenceOptions {
+                    expiry: Presence::Required,
+                    ..Default::default()
+                },
+                temporal_options: TemporalOptions {
+                    epsilon: chrono::Duration::seconds(JWT_CLOCK_SKEW_SECS),
+                    now: None,
+                },
+                ..Default::default()
+            })
+            .context("JWT failed temporal validation")?;
 
         serde_json::to_value(payload).context("failed to reencode JWT")
     }

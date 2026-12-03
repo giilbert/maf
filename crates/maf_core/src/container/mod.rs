@@ -2,6 +2,7 @@ mod activity;
 mod io;
 mod limits;
 pub mod meta;
+mod request_signing;
 pub mod runtime;
 
 use std::collections::HashMap;
@@ -489,6 +490,11 @@ impl ContainerHandle {
         self.signals.finished.cancelled().await;
     }
 
+    /// Returns true once the container has stopped and cleaned up (see [`Self::wait_for_finish`]).
+    pub fn is_finished(&self) -> bool {
+        self.signals.finished.is_cancelled()
+    }
+
     /// Returns the time it took the container to become ready to receive connections and other
     /// events. Timeouts after the provided duration.
     pub async fn ready(&self, timeout: Duration) -> anyhow::Result<Duration> {
@@ -555,10 +561,18 @@ impl WasiHttpView for ContainerData {
     }
 }
 
-#[derive(Debug)]
 pub struct WasiHttpHooksData {
     id: Uuid,
     secret: String,
+}
+
+impl std::fmt::Debug for WasiHttpHooksData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the room secret.
+        f.debug_struct("WasiHttpHooksData")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WasiHttpHooksData {
@@ -584,12 +598,29 @@ impl WasiHttpHooks for WasiHttpHooksData {
                 )>,
             > + Send,
     > {
-        // Insert a header allowing the server to identify the room making the request and verify
-        // its authenticity. The header is in the format `X-Maf-Id: room:<id>:<secret>`.
-        request.headers_mut().insert(
-            "X-Maf-Id",
-            format!("room:{}:{}", self.id, self.secret).parse().unwrap(),
+        // Sign the request so the receiver can verify which room sent it, without sending the
+        // room's secret (see `request_signing` for the format).
+        let path_and_query = request
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        let signature = request_signing::sign_request(
+            self.id,
+            &self.secret,
+            utils::now_as_secs(),
+            request.method(),
+            path_and_query,
         );
+        match http::HeaderValue::try_from(signature) {
+            Ok(value) => {
+                request
+                    .headers_mut()
+                    .insert(request_signing::HEADER_NAME, value);
+            }
+            // Unreachable in practice (ASCII-only value), but never panic the host over a header.
+            Err(error) => tracing::error!(%error, room_id = %self.id, "invalid X-Maf-Id header"),
+        }
 
         Box::new(async move {
             use http_body_util::BodyExt;

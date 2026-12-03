@@ -30,7 +30,6 @@ pub struct RunCommand {
 }
 
 pub async fn handle_run(context: &mut Context, args: RunCommand) -> anyhow::Result<()> {
-    let project = context.assert_project();
     let build_mode = if args.release {
         DevServerBuildMode::Release
     } else {
@@ -41,8 +40,9 @@ pub async fn handle_run(context: &mut Context, args: RunCommand) -> anyhow::Resu
     // not. This will probably change in the future.
     let mode = match args.file {
         Some(file_path) => StartDevServerMode::RunWasmFile { file_path },
+        // Only running a project needs a project; `maf run file.wasm` works anywhere.
         None => StartDevServerMode::RunProject {
-            config: project.clone(),
+            config: context.assert_project()?.clone(),
             build_mode,
         },
     };
@@ -62,8 +62,12 @@ pub fn run_build_command(base_path: &Path, command: &str) -> anyhow::Result<()> 
     print_dimmed!("[dev] Running build command `{}`", command);
 
     let start = std::time::Instant::now();
-    let mut command = command.split(" ");
-    let executable = command.next().expect("Command must have an executable");
+    // `split_whitespace` so repeated spaces don't produce empty arguments. (No shell quoting is
+    // supported: arguments cannot contain spaces.)
+    let mut command = command.split_whitespace();
+    let executable = command
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("build command is empty"))?;
 
     let args = command.collect::<Vec<_>>();
 
@@ -85,7 +89,7 @@ pub fn run_build_command(base_path: &Path, command: &str) -> anyhow::Result<()> 
             )
             .red()
         );
-        std::process::exit(1);
+        anyhow::bail!("build command failed");
     }
 
     print_dimmed!("[dev] Build completed in {:.2?}", start.elapsed());

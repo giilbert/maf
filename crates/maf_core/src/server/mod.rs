@@ -6,7 +6,7 @@ mod room_storage;
 mod routes;
 mod types;
 
-pub use app::App;
+pub use app::{App, hash_api_secret};
 pub use bundle::Bundle;
 pub use connection::{
     ConnectionCommand, WsConnection, WsConnectionHandle, WsUpgradeOptions, do_ws_upgrade,

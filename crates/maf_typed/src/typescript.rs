@@ -183,6 +183,7 @@ impl TypeScriptCodegen {
                         let optional = if required.contains(key) { "" } else { "?" };
                         lines.push(format!(
                             "{key}{optional}:{spacing}{ts_type}",
+                            key = property_key(key),
                             // If the first character is a newline, we don't add extra spacing
                             spacing = if ts_type.starts_with('\n') { "" } else { " " },
                         ));
@@ -277,30 +278,52 @@ impl TypeScriptCodegen {
     }
 
     fn emit_store(&self, store: &StoreSerialized) -> anyhow::Result<String> {
-        let mut output = String::new();
+        let name = string_literal(&store.name);
 
-        output.push_str(&format!("\"{}\": {{\n", store.name));
-        output.push_str(&self.indent(format!("name: \"{}\";", store.name.replace("\"", "\\\""))));
+        let mut output = String::new();
+        output.push_str(&format!("{name}: {{\n"));
+        output.push_str(&self.indent(format!("name: {name};")));
         output.push('\n');
         output.push_str(&self.indent(format!(
             "select: {};",
             self.format_type(store.select.as_value())?
         )));
-        output.push('\n');
+        output.push_str("\n};");
 
         Ok(output)
     }
 
     fn emit_rpc(&self, rpc: &maf_schemas::typed::RpcSerialized) -> anyhow::Result<String> {
         Ok(format!(
-            "\"{name}\": {{\n  name: \"{name}\";\n  params: {};\n  result: {};\n}};",
+            "{name}: {{\n  name: {name};\n  params: {};\n  result: {};\n}};",
             match rpc.params.as_ref() {
                 Some(params) => self.format_type(params.as_value())?,
                 None => "void".to_string(),
             },
             self.format_type(rpc.result.as_value())?,
-            name = rpc.name.replace("\"", "\\\"")
+            name = string_literal(&rpc.name)
         ))
+    }
+}
+
+/// Formats `value` as a TypeScript string literal, escaping it as JSON does.
+fn string_literal(value: &str) -> String {
+    serde_json::Value::from(value).to_string()
+}
+
+/// Formats an object property key: bare if it is a valid identifier, quoted otherwise (for example
+/// serde-renamed keys such as `a-b`).
+fn property_key(key: &str) -> String {
+    let mut chars = key.chars();
+    let is_identifier = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+
+    if is_identifier {
+        key.to_string()
+    } else {
+        string_literal(key)
     }
 }
 
@@ -475,6 +498,52 @@ mod tests {
   | {
     Err: string;
   }"#
+        );
+    }
+
+    #[allow(dead_code)]
+    #[derive(JsonSchema)]
+    struct RenamedFields {
+        #[serde(rename = "kebab-key")]
+        kebab: String,
+        normal: String,
+    }
+
+    #[test]
+    fn quotes_non_identifier_keys() {
+        assert_eq!(
+            format_schema::<RenamedFields>(true),
+            "{\n  \"kebab-key\": string;\n  normal: string;\n}"
+        );
+    }
+
+    #[test]
+    fn emit_produces_balanced_braces_for_stores_and_rpcs() {
+        let mut settings = SchemaSettings::default();
+        settings.inline_subschemas = true;
+        let mut generator = schemars::SchemaGenerator::new(settings);
+
+        let schema = maf_schemas::typed::AppSchema {
+            stores: vec![maf_schemas::typed::StoreSerialized {
+                name: "counter".to_string(),
+                select: std::sync::Arc::new(i32::json_schema(&mut generator)),
+            }],
+            rpcs: vec![maf_schemas::typed::RpcSerialized {
+                name: "increment".to_string(),
+                params: None,
+                result: std::sync::Arc::new(TestObject::json_schema(&mut generator)),
+            }],
+        };
+
+        let output = super::TypeScriptCodegen::new(schema).emit().unwrap();
+
+        assert!(output.contains(
+            "export type MafStoresList = {\n  \"counter\": {\n    name: \"counter\";\n    select: number;\n  };\n};"
+        ), "{output}");
+        assert_eq!(
+            output.matches('{').count(),
+            output.matches('}').count(),
+            "unbalanced braces in:\n{output}"
         );
     }
 }

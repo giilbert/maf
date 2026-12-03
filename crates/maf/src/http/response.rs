@@ -11,16 +11,33 @@ pub struct Response {
     body: ResponseBody,
 }
 
-impl From<IncomingResponse> for Response {
-    fn from(value: IncomingResponse) -> Self {
-        Response {
-            status: StatusCode::from_u16(value.status()).expect("Invalid status code"),
-            headers: crate::http::fields_to_header_map(&value.headers())
-                .expect("Failed to convert fields to header map"),
+/// An error converting a raw WASI response into a [`Response`]. These come from the remote server
+/// (or a bug in the host), so they are reported instead of panicking the app.
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidResponseError {
+    #[error("invalid status code: {0}")]
+    Status(u16),
+    #[error("invalid response header: {0}")]
+    Header(#[from] crate::http::ConvertError),
+    #[error("response body already consumed")]
+    BodyConsumed,
+}
+
+impl TryFrom<IncomingResponse> for Response {
+    type Error = InvalidResponseError;
+
+    fn try_from(value: IncomingResponse) -> Result<Self, Self::Error> {
+        let status = value.status();
+        Ok(Response {
+            status: StatusCode::from_u16(status)
+                .map_err(|_| InvalidResponseError::Status(status))?,
+            headers: crate::http::fields_to_header_map(&value.headers())?,
             body: ResponseBody {
-                inner: value.consume().expect("Response body already consumed"),
+                inner: value
+                    .consume()
+                    .map_err(|_| InvalidResponseError::BodyConsumed)?,
             },
-        }
+        })
     }
 }
 

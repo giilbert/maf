@@ -77,19 +77,27 @@ $ maf app create
 
 #### `maf app credentials`
 
-Fetches the MAF Platform credentials for a specific application.
+Generates new MAF Platform credentials (`MAF_CLIENT_ID` and `MAF_CLIENT_SECRET`)
+for a specific application and writes them to `credentials.txt`.
+
+MAF only stores a hash of the client secret, so it cannot show an existing
+secret again. Each run **rotates** the secret: the previous one stops working
+immediately, so update any services using it. The command asks for
+confirmation first.
 
 **Usage**
 
 ```bash
-# [1] Fetch credentials for the current project's app
+# [1] Generate credentials for the current project's app
 $ maf app credentials
-# [2] Fetch credentials for a specific app by name
+# [2] Generate credentials for a specific app by name
 $ maf app credentials [name]
 ```
 
 If no name is provided, the command will attempt to read the `maf-project.toml`
 file in the current directory to determine the app name.
+
+`credentials.txt` is only readable by you. Do not commit it.
 
 #### `maf app view`
 

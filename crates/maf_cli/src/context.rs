@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{GlobalConfig, ProjectConfig};
-use crate::pretty;
 
 pub struct Context {
     pub client: reqwest::Client,
@@ -45,26 +44,25 @@ impl Context {
         })
     }
 
-    pub fn assert_project(&self) -> &ProjectConfig {
-        match &self.project_config {
-            Some(config) => config,
-            None => {
-                pretty::error!(
-                    "No project configuration found in the current directory or any parent directory."
-                );
-                std::process::exit(1);
-            }
-        }
+    /// Returns the current project's configuration, or an error if the command is not run inside
+    /// a project.
+    pub fn assert_project(&self) -> anyhow::Result<&ProjectConfig> {
+        self.project_config.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No project configuration found in the current directory or any parent directory."
+            )
+        })
     }
 
-    pub fn assert_token(&self) {
+    /// Returns an error if the user is not logged in.
+    pub fn assert_token(&self) -> anyhow::Result<()> {
         let token = self.global_config.token.as_deref();
         if token.is_some_and(|t| !t.is_empty()) {
+            Ok(())
         } else {
-            pretty::error!(
+            anyhow::bail!(
                 "You need to be logged in to perform this action. Please run `maf auth login`."
-            );
-            std::process::exit(1);
+            )
         }
     }
 
@@ -88,7 +86,7 @@ impl Context {
         if response.status().is_success() {
             Ok(response)
         } else {
-            Err(handle_error_response(response).await?)
+            Err(handle_error_response(response).await.into())
         }
     }
 
@@ -125,19 +123,35 @@ impl Context {
     }
 }
 
-pub async fn handle_error_response(response: reqwest::Response) -> anyhow::Result<anyhow::Error> {
+/// A non-success HTTP response from the MAF server. Callers can `downcast_ref` to this to react
+/// to specific statuses (e.g. 404).
+#[derive(Debug, thiserror::Error)]
+#[error("Request failed with status: {status}.\nMessage: \"{message}\"")]
+pub struct HttpError {
+    pub status: reqwest::StatusCode,
+    pub message: String,
+}
+
+/// Turns a non-success response into an [`HttpError`]. Bodies that are not MAF error JSON (for
+/// example an HTML 502 page from a proxy) still keep their status code.
+pub async fn handle_error_response(response: reqwest::Response) -> HttpError {
     let status = response.status();
-    let response = response.json::<ErrorResponse>().await?;
+    let body = response.text().await.unwrap_or_default();
 
-    if response.r#type != "error" {
-        anyhow::bail!("Unable to get error message from server.");
-    }
+    let message = match serde_json::from_str::<ErrorResponse>(&body) {
+        Ok(error) if error.r#type == "error" => error.data.message,
+        _ if body.trim().is_empty() => "<empty response body>".to_string(),
+        _ => {
+            const MAX_LEN: usize = 200;
+            let mut text: String = body.chars().take(MAX_LEN).collect();
+            if body.chars().count() > MAX_LEN {
+                text.push('…');
+            }
+            text
+        }
+    };
 
-    Err(anyhow::anyhow!(
-        "Request failed with status: {}.\nMessage: \"{}\"",
-        status,
-        response.data.message
-    ))
+    HttpError { status, message }
 }
 
 #[derive(Deserialize)]

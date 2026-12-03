@@ -24,14 +24,38 @@ use crate::server::types::AppOrgPath;
 #[derive(Debug, Clone)]
 pub struct App(Arc<AppInner>);
 
-#[derive(Debug)]
 struct AppInner {
     id: Uuid,
     name: String,
     org: String,
     config: ProjectConfigFile,
     api_client_id: String,
-    api_secret: String,
+    /// See [`hash_api_secret`].
+    api_secret_hash: String,
+}
+
+/// Hashes an app API secret for storage and comparison: base64 (standard, padded) of SHA-256.
+///
+/// The secrets are 32+ random characters, so a fast unsalted hash is enough: there is nothing to
+/// brute-force. Must stay in sync with the `hash_app_api_secrets` migration.
+pub fn hash_api_secret(secret: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(secret.as_bytes()))
+}
+
+impl std::fmt::Debug for AppInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppInner")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("org", &self.org)
+            .field("config", &self.config)
+            .field("api_client_id", &self.api_client_id)
+            .field("api_secret_hash", &"<redacted>")
+            .finish()
+    }
 }
 
 impl App {
@@ -42,18 +66,19 @@ impl App {
         name: impl AsRef<str>,
         org: impl AsRef<str>,
         serialized: maf_schemas::apps::App,
-    ) -> Result<Self, toml::de::Error> {
+        api_secret_hash: String,
+    ) -> Result<Self, maf_schemas::project_config::ProjectConfigError> {
         Ok(Self(Arc::new(AppInner {
             id: serialized.id,
             name: name.as_ref().to_string(),
             org: org.as_ref().to_string(),
             config: serialized
                 .config
-                .map(|config| toml::from_str(&config))
+                .map(|config| ProjectConfigFile::parse(&config))
                 .transpose()?
                 .unwrap_or_else(|| ProjectConfigFile::default_for(name)),
             api_client_id: serialized.api_client_id,
-            api_secret: serialized.api_secret,
+            api_secret_hash,
         })))
     }
 
@@ -81,7 +106,17 @@ impl App {
     /// Checks if the given API credentials match the app's stored credentials. This is used to
     /// authenticate service accounts that are trying to access the app's resources.
     pub fn validate_api_credentials(&self, id: &str, secret: &str) -> bool {
-        self.0.api_client_id == id && self.0.api_secret == secret
+        use subtle::ConstantTimeEq;
+
+        // Constant-time comparison, so response timing does not reveal how much of a guessed
+        // secret is correct. Both checks always run (`&`, not `&&`).
+        let id_matches = self.0.api_client_id.as_bytes().ct_eq(id.as_bytes());
+        let secret_matches = self
+            .0
+            .api_secret_hash
+            .as_bytes()
+            .ct_eq(hash_api_secret(secret).as_bytes());
+        (id_matches & secret_matches).into()
     }
 
     /// Returns an [`AppNameAndOrgSlug`] for this app, which is used in various places as a unique
@@ -140,5 +175,19 @@ where
             .ok_or_else(|| ErrorResponse::not_found(Some("App not found.")))?;
 
         Ok(app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hash_api_secret;
+
+    #[test]
+    fn hash_matches_database_migration_format() {
+        // Produced by the migration's SQL: encode(sha256(convert_to(.., 'UTF8')), 'base64').
+        assert_eq!(
+            hash_api_secret("test-token-é123"),
+            "p1mdMvxsu8AgJ4rtUI4Dpf//aOg3Pjn+LSmGvg89bLM="
+        );
     }
 }

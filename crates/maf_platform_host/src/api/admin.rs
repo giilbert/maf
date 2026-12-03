@@ -68,7 +68,7 @@ async fn create_user(
     State(state): State<AppState>,
     Json(payload): Json<maf_schemas::admin::CreateUser>,
 ) -> Result<Json<UserWithOrgsAdminView>, ErrorResponse> {
-    tracing::info!("Creating user with username: {:?}", payload);
+    tracing::info!(username = %payload.username, "creating user");
 
     if payload.username.trim().is_empty() {
         return Err(ErrorResponse::bad_request(Some(
@@ -153,7 +153,7 @@ async fn delete_user(
         )));
     }
 
-    state
+    let deleted = state
         .db()
         .transaction::<_, _, TxnError>(|tx| {
             Box::pin(async move {
@@ -196,7 +196,12 @@ async fn delete_user(
                 })
             })
         })
-        .await
-        .map(Json)
-        .map_err(Into::into)
+        .await?;
+
+    // Deleting an org cascades to its apps, so drop them from the app cache too.
+    for org in &deleted.deleted_orgs {
+        state.invalidate_org_app_cache(&org.slug).await;
+    }
+
+    Ok(Json(deleted))
 }

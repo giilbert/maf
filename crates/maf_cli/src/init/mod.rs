@@ -4,7 +4,7 @@ use std::process;
 
 use anyhow::Context;
 use dialoguer::Select;
-use include_dir::{include_dir, Dir, DirEntry};
+use include_dir::{Dir, DirEntry, include_dir};
 
 use crate::input::input;
 use crate::pretty;
@@ -178,12 +178,10 @@ fn run_setup_commands(options: InitOptions) -> anyhow::Result<()> {
                 if std::fs::exists(&path)
                     .map_err(|e| anyhow::anyhow!("Failed to check if path exists: {}", e))?
                 {
-                    pretty::error!(
+                    anyhow::bail!(
                         "File {} already exists. Please remove it before proceeding.",
                         path.display().to_string().bold(),
                     );
-
-                    std::process::exit(1);
                 }
             }
         }

@@ -1,5 +1,3 @@
-use std::ptr::NonNull;
-
 /// Vector with generational indices
 #[derive(Debug, Clone)]
 pub struct GenVec<T> {
@@ -105,12 +103,15 @@ impl<T> GenVec<T> {
     pub fn remove(&mut self, idx: GenIdx) -> Option<T> {
         let entry = self.storage.get_mut(idx.index as usize)?;
 
-        if entry.generation == idx.generation {
-            self.free_list.push(idx.index);
-            entry.item.take()
-        } else {
-            None
+        if entry.generation != idx.generation {
+            return None;
         }
+
+        // Only free the slot if it was occupied: removing twice must not put the same index on
+        // the free list twice, or two later pushes would share a slot.
+        let item = entry.item.take()?;
+        self.free_list.push(idx.index);
+        Some(item)
     }
 
     #[allow(dead_code)]
@@ -122,16 +123,17 @@ impl<T> GenVec<T> {
     }
 
     #[allow(dead_code)]
-    pub fn iter_mut(&mut self) -> IterMut<'_, T> {
-        let len = self.storage.len();
-        // SAFETY: self.storage is guaranteed to be non-null and valid.
-        let start = unsafe { NonNull::new_unchecked(self.storage.as_mut_ptr()) };
-        IterMut {
-            start,
-            current: 0,
-            len,
-            _marker: std::marker::PhantomData,
-        }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (GenIdx, &mut T)> {
+        self.storage
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let idx = GenIdx {
+                    generation: entry.generation,
+                    index: index as u32,
+                };
+                entry.item.as_mut().map(|item| (idx, item))
+            })
     }
 }
 
@@ -163,42 +165,46 @@ impl<'a, T> Iterator for Iter<'a, T> {
     }
 }
 
-pub struct IterMut<'a, T> {
-    start: NonNull<GenEntry<T>>,
-    current: usize,
-    len: usize,
-    // Ensure the mutable borrow of GenVec<T> is valid for the lifetime of the iterator
-    _marker: std::marker::PhantomData<&'a mut T>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl<'a, T> Iterator for IterMut<'a, T> {
-    type Item = (GenIdx, &'a mut T);
+    #[test]
+    fn remove_twice_does_not_double_free_slot() {
+        let mut vec = GenVec::new();
+        let a = vec.push("a");
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let entry = loop {
-            if self.current >= self.len {
-                return None;
-            }
+        assert_eq!(vec.remove(a), Some("a"));
+        assert_eq!(vec.remove(a), None);
 
-            // SAFETY: The caller needs to ensure that the `start` is a valid pointer to the first
-            // element of the vector and that the `length` is the length of the vector. It is
-            // guaranteed that `self.current` is less than `self.len`, so the pointer arithmetic is
-            // within bounds.
-            let entry = unsafe { &mut *self.start.as_ptr().add(self.current) };
+        let b = vec.push("b");
+        let c = vec.push("c");
+        assert_ne!(b, c);
+        assert_eq!(vec.get(b), Some(&"b"));
+        assert_eq!(vec.get(c), Some(&"c"));
+    }
 
-            match entry.item {
-                Some(_) => break entry,
-                None => self.current += 1,
-            }
-        };
+    #[test]
+    fn stale_index_is_rejected_after_reuse() {
+        let mut vec = GenVec::new();
+        let a = vec.push(1);
+        vec.remove(a);
+        let b = vec.push(2);
 
-        let idx = GenIdx {
-            generation: entry.generation,
-            index: self.current as u32,
-        };
-        let item = entry.item.as_mut().expect("item is None");
+        assert_eq!(vec.get(a), None);
+        assert_eq!(vec.get(b), Some(&2));
+    }
 
-        self.current += 1;
-        Some((idx, item))
+    #[test]
+    fn iter_mut_skips_free_slots() {
+        let mut vec = GenVec::new();
+        let a = vec.push(1);
+        vec.push(2);
+        vec.remove(a);
+
+        for (_, item) in vec.iter_mut() {
+            *item *= 10;
+        }
+        assert_eq!(vec.iter().map(|(_, v)| *v).collect::<Vec<_>>(), vec![20]);
     }
 }

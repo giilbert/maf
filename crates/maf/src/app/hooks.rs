@@ -72,13 +72,13 @@ pub enum HookError {
     #[error("hook method `{0}` not found")]
     MethodNotFound(String),
     #[error("hook function in `{0}` error: {1}")]
-    FunctionError(String, anyhow::Error),
+    FunctionError(String, #[source] anyhow::Error),
     #[error("hook response serialization error: {0}")]
     ResponseSerializationError(#[from] serde_json::Error),
     #[error("hook response error: {0}")]
     ResponseError(#[from] platform::SendError),
-    #[error("infalliable error: {0}")]
-    Infalliable(#[from] std::convert::Infallible),
+    #[error("infallible error: {0}")]
+    Infallible(#[from] std::convert::Infallible),
 }
 
 #[allow(unused)]

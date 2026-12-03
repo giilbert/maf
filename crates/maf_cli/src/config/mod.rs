@@ -3,10 +3,10 @@ mod project_config;
 
 use clap::Subcommand;
 use colored::Colorize;
-pub use global_config::GlobalConfig;
+pub use global_config::{GlobalConfig, write_private_file};
 pub use project_config::ProjectConfig;
 
-use crate::{pretty, Context};
+use crate::{Context, pretty};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ConfigCommands {

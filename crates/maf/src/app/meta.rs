@@ -5,12 +5,12 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use maf_schemas::apps::{MetaEntry, MetaVisibility};
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
+use crate::App;
 use crate::callable::{BoxedCallable, CallableFetch};
 use crate::platform::{Platform, TargetPlatform};
-use crate::App;
 
 #[repr(transparent)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -39,9 +39,9 @@ pub struct MetaStorage {
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
     #[error("Failed to serialize JSON: {0}")]
-    SerializationError(serde_json::Error),
+    SerializationError(#[source] serde_json::Error),
     #[error("Failed to deserialize JSON: {0}")]
-    DeserializationError(serde_json::Error),
+    DeserializationError(#[source] serde_json::Error),
     #[error("Meta entry not found")]
     NotFound,
 }

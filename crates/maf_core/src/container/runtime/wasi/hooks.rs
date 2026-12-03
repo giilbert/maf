@@ -16,12 +16,15 @@ pub struct HookRequest {
 pub struct FutureHookRequest {
     next_request: Option<HookRequest>,
     channel: mpsc::Receiver<HookRequest>,
+    /// Set once the channel is closed and drained.
+    closed: bool,
 }
 
 impl FutureHookRequest {
     pub fn new(container_data: &mut ContainerData) -> anyhow::Result<Self> {
         Ok(Self {
             next_request: None,
+            closed: false,
             channel: container_data
                 .hook_request_rx
                 .take()
@@ -50,6 +53,7 @@ impl bindings::HostFutureHookRequest for ContainerData {
                 self.update_last_activity();
                 Ok(self.resources.push(hook_request)?)
             }
+            None if future_hook_request.closed => Err(bindings::ListenError::Closed.into()),
             None => Err(bindings::ListenError::NotReady.into()),
         }
     }
@@ -65,7 +69,14 @@ impl bindings::HostFutureHookRequest for ContainerData {
 #[async_trait]
 impl wasmtime_wasi::p2::Pollable for FutureHookRequest {
     async fn ready(&mut self) {
-        self.next_request = self.channel.recv().await;
+        // Never receive while a request is buffered: that would drop it (and its responder).
+        if self.next_request.is_some() || self.closed {
+            return;
+        }
+        match self.channel.recv().await {
+            Some(request) => self.next_request = Some(request),
+            None => self.closed = true,
+        }
     }
 }
 
@@ -109,9 +120,12 @@ impl HookRequest {
         &mut self,
         response: bindings::HookBody,
     ) -> Result<(), bindings::SendError> {
-        self.response_tx
-            .take()
-            .expect("request already responded to")
+        // A guest calling `respond` twice is a guest bug, not a host invariant: report it as a
+        // closed channel instead of panicking the host task.
+        let Some(response_tx) = self.response_tx.take() else {
+            return Err(bindings::SendError::Closed);
+        };
+        response_tx
             .send(response)
             .map_err(|_| bindings::SendError::Closed)
     }
