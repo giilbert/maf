@@ -5,7 +5,7 @@ use colored::Colorize;
 use fmtsize::{Conventional, FmtSize as _};
 use maf_core::server::RoomHostImpl;
 use maf_schemas::apps::{JsonMetaEntry, MetaVisibility, RoomKey};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::api::AppState;
 use crate::storage::repos::user_repo;
@@ -29,15 +29,36 @@ impl DevConsole {
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
-        let mut input = String::new();
-        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        // Read stdin on a plain OS thread rather than with `tokio::io::stdin()`. Tokio's stdin is a
+        // blocking read on the runtime's blocking pool that can't be cancelled, and the runtime
+        // waits for it on shutdown, so Ctrl-C would hang until Enter was pressed. A detached
+        // thread doesn't hold up the runtime and dies with the process.
+        let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+        std::thread::Builder::new()
+            .name("dev-console-stdin".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::stdin().lock().lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })?;
+
+        let cancel = self.state.cancel_token().clone();
 
         loop {
-            input.clear();
-
             tokio::io::stdout().flush().await?;
 
-            reader.read_line(&mut input).await?;
+            let input = tokio::select! {
+                line = lines.recv() => match line {
+                    Some(line) => line,
+                    // stdin closed (EOF); nothing more to read.
+                    None => return Ok(()),
+                },
+                () = cancel.cancelled() => return Ok(()),
+            };
 
             let command = input.trim();
             if command.is_empty() {
